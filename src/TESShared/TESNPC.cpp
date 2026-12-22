@@ -2846,7 +2846,10 @@ static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
     const UInt16 uiStrips = pStripsSrc->GetStripCount();
     const UInt16* pSrcLens = pStripsSrc->GetStripLengths();
     const UInt16* pSrcLists = pStripsSrc->GetStripLists();
-    const UInt32 uiListSum = pStripsSrc->GetStripLengthSum();
+    UInt32 uiListSum = 0;
+    if (pSrcLens)
+        for (UInt16 s = 0; s < uiStrips; s++)
+            uiListSum += pSrcLens[s];
     if (!uiStrips || !pSrcLens || !pSrcLists || !uiListSum)
         return apSrc->CreateDeepCopy();
 
@@ -3015,14 +3018,12 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
 
     if (bUpdateTBN)
         pData->SetAdditionalGeometryData(pPP->CreateRendererSpecificProperty(pGeom));
-    // Keep STATIC (unless VOLATILE) with KEEP_ALL so VB packs once and clears NORMAL_MASK instead of repacking every frame.
+    // Keep STATIC (unless VOLATILE) with KEEP_ALL so the next draw pass allocates a fresh VB chip
+    // using the active skinned shader declaration, packs once, and clears NORMAL_MASK.
     if (pData->GetConsistency() != NiGeometryData::VOLATILE)
         pData->SetConsistency(NiGeometryData::STATIC);
     pData->AddKeepFlags(NiGeometryData::KEEP_ALL);
     pData->MarkAsChanged(NiGeometryData::NORMAL_MASK);
-    NiRenderer* pRenderer = NiRenderer::GetRenderer();
-    if (pRenderer && pGeom->GetShader())
-        pRenderer->PrecacheGeometry(pGeom, 0, 0, 0);
 }
 }
 #endif
