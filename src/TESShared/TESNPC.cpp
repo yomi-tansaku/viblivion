@@ -2783,6 +2783,22 @@ static inline UInt32 SeamHashCell(int ix, int iy, int iz)
     return ((UInt32)ix * 73856093u) ^ ((UInt32)iy * 19349663u) ^ ((UInt32)iz * 83492791u);
 }
 
+static inline void SeamPushGridEntry(
+    std::vector<SeamGridEntry>& arEntries,
+    std::vector<int>& arHeads,
+    UInt32 auiMask,
+    int aix,
+    int aiy,
+    int aiz,
+    int aiMesh,
+    UInt32 auiVert)
+{
+    UInt32 uiH = SeamHashCell(aix, aiy, aiz) & auiMask;
+    SeamGridEntry kE = { aix, aiy, aiz, aiMesh, auiVert, arHeads[uiH] };
+    arHeads[uiH] = (int)arEntries.size();
+    arEntries.push_back(kE);
+}
+
 static inline void SeamGatherCellHits(
     const std::vector<SeamGridEntry>& arEntries,
     const std::vector<int>& arHeads,
@@ -2901,9 +2917,7 @@ static bool SeamCollectKeptTris(const NiGeometryData* apData, UInt32 auiVerts, c
     return true;
 }
 
-// Canonicalizes coincident bind-space corners in arScratch.vKeptTris into arScratch.vCanon and builds
-// deduplicated canonical triangle edges in arScratch.vEdges / arScratch.vEdgeHeads.
-// Returns the number of unique canonical vertices.
+// Canonicalize coincident bind-space corners in vKeptTris and build unique edges; returns canonical vertex count.
 static UInt32 SeamCanonicalizeAndBuildEdges(const NiPoint3* apBindVerts, SeamScratch& arScratch)
 {
     const float fInvCell = 1000.0f;
@@ -2948,10 +2962,7 @@ static UInt32 SeamCanonicalizeAndBuildEdges(const NiPoint3* apBindVerts, SeamScr
         if (iFound < 0)
         {
             iFound = (int)(uiNextCanon++);
-            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiMask;
-            SeamGridEntry kE = { ix, iy, iz, iFound, v, vHeads[uiH] };
-            vHeads[uiH] = (int)vEntries.size();
-            vEntries.push_back(kE);
+            SeamPushGridEntry(vEntries, vHeads, uiMask, ix, iy, iz, iFound, v);
         }
         vCanon[v] = iFound;
     }
@@ -3227,8 +3238,7 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
     }
 }
 
-// Propagates a damped bind-space normal delta from welded open-boundary rim vertices to their
-// 1-ring topological neighbors (strictly via triangle edges, canonicalized across UV splits).
+// Blend damped bind-space normal deltas from welded rim vertices to 1-ring edge neighbors across UV splits.
 static void SeamFeatherOneRing(SeamMeshPose& arPose, float afBlend, SeamScratch& arScratch)
 {
     const size_t uiOrigWrites = arPose.vDirtyWrites.size();
@@ -3283,12 +3293,7 @@ static void SeamFeatherOneRing(SeamMeshPose& arPose, float afBlend, SeamScratch&
         if (SeamGridCoord(kBP.x, fInvCell, ix)
             && SeamGridCoord(kBP.y, fInvCell, iy)
             && SeamGridCoord(kBP.z, fInvCell, iz))
-        {
-            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiRimMask;
-            SeamGridEntry kE = { ix, iy, iz, (int)w, u, vHeads[uiH] };
-            vHeads[uiH] = (int)vEntries.size();
-            vEntries.push_back(kE);
-        }
+            SeamPushGridEntry(vEntries, vHeads, uiRimMask, ix, iy, iz, (int)w, u);
         NiPoint3 kOld = pBindNorms[u];
         if (kOld.Unitize() > 0.0f && SeamIsFinite(kOld))
         {
@@ -3485,8 +3490,7 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         return;
     const UInt32 uiVerts = pData->GetVertexCount();
 
-    // Shared body/armor meshes share NiGeometryData, NiSkinPartition, and TangentSpaceData across actors.
-    // Prepare all copy-on-write clones before mutating pGeom so any failed clone leaves it untouched.
+    // Clone all shared mesh/skin/TBN state up front so a failed allocation leaves pGeom untouched.
     NiPointer<NiObject> spDataCopy;
     NiGeometryData* pTargetData = pData;
     if (pData->GetRefCount() > 1)
@@ -3556,13 +3560,27 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         pGeom->SetSkinInstance(spNewSkin);
         pSkin = spNewSkin;
     }
-    else if (pSkin && pSkin->GetSkinPartition()
-        && pSkin->GetSkinPartition()->GetPartitionCount() > 0
-        && pSkin->GetSkinPartition()->GetPartitions()
-        && pSkin->GetSkinPartition()->GetPartitions()[0].m_pkBuffData)
+    else if (pSkin && pSkin->GetSkinPartition())
     {
-        // Drop the old static VB chip so the welded normals repack once instead of forcing MUTABLE every frame.
-        NiRenderer::RemoveSkinPartitionRendererData(pSkin->GetSkinPartition());
+        NiSkinPartition* pPart = pSkin->GetSkinPartition();
+        const NiSkinPartition::Partition* pParts = pPart->GetPartitions();
+        bool bHasBuffData = false;
+        if (pParts)
+        {
+            for (UInt32 uiP = 0; uiP < pPart->GetPartitionCount(); uiP++)
+            {
+                if (pParts[uiP].m_pkBuffData)
+                {
+                    bHasBuffData = true;
+                    break;
+                }
+            }
+        }
+        if (bHasBuffData)
+        {
+            // Drop the old static VB chip so the welded normals repack once instead of forcing MUTABLE every frame.
+            NiRenderer::RemoveSkinPartitionRendererData(pPart);
+        }
     }
 
     BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
@@ -3639,8 +3657,7 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
 
     if (bUpdateTBN)
         pData->SetAdditionalGeometryData(pPP->CreateRendererSpecificProperty(pGeom));
-    // Keep STATIC (unless VOLATILE) with KEEP_ALL so the next draw pass allocates a fresh VB chip
-    // using the active skinned shader declaration, packs once, and clears NORMAL_MASK.
+    // Keep STATIC (unless VOLATILE) with KEEP_ALL so the next draw repacks once under the active skin decl.
     if (pData->GetConsistency() != NiGeometryData::VOLATILE)
         pData->SetConsistency(NiGeometryData::STATIC);
     pData->AddKeepFlags(NiGeometryData::KEEP_ALL);
@@ -3707,10 +3724,7 @@ static void SeamFixTree(NiNode* p3D)
         }
     }
 
-    // Strictly descending one-way propagation on seam-vicinity vertices only:
-    //   Head -> UpperBody -> Arms -> Hand (UpperBody -> Hand only when no Arms mesh exists)
-    //   LowerBody -> Foot
-    // Head, Ears, and LowerBody are never modified.
+    // One-way descending weld (Head -> UpperBody -> Arms -> Hand, LowerBody -> Foot); Head/Ears/LowerBody stay read-only.
     if (bPairHeadUpper)
         SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f, kScratch);
     if (bPairUpperArms)
@@ -3722,10 +3736,10 @@ static void SeamFixTree(NiNode* p3D)
     if (bPairLowerFoot)
         SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f, kScratch);
 
-    static const int aiWriteTiers[] = { SEAM_UPPER_BODY, SEAM_ARMS, SEAM_HAND, SEAM_FOOT };
-    for (size_t w = 0; w < sizeof(aiWriteTiers) / sizeof(aiWriteTiers[0]); w++)
+    static const int s_aiWriteTiers[] = { SEAM_UPPER_BODY, SEAM_ARMS, SEAM_HAND, SEAM_FOOT };
+    for (size_t w = 0; w < sizeof(s_aiWriteTiers) / sizeof(s_aiWriteTiers[0]); w++)
     {
-        int t = aiWriteTiers[w];
+        int t = s_aiWriteTiers[w];
         for (size_t i = 0; i < aTiers[t].size(); i++)
         {
             if (t == SEAM_UPPER_BODY && bPairHeadUpper)
