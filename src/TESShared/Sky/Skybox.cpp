@@ -444,14 +444,15 @@ namespace
             pkUVs[2] = NiPoint2(1.0f, 1.0f); // BR
             pkUVs[3] = NiPoint2(0.0f, 1.0f); // BL
 
-            // Clockwise inward-facing DirectX winding (TL->TR->BR, TL->BR->BL).
+            // Counter-clockwise inward-facing winding (TL->BR->TR, TL->BL->BR).
+            // Matches Gamebryo/Oblivion's front-face convention (see SkyShader::CreateSkyQuad).
             UInt16* pusIndices = new UInt16[6];
             pusIndices[0] = 0;
-            pusIndices[1] = 1;
-            pusIndices[2] = 2;
+            pusIndices[1] = 2;
+            pusIndices[2] = 1;
             pusIndices[3] = 0;
-            pusIndices[4] = 2;
-            pusIndices[5] = 3;
+            pusIndices[4] = 3;
+            pusIndices[5] = 2;
 
             // SkyShader's vertex declaration expects POSITION, COLOR, and TEXCOORD0.
             NiColorA* pkColors = new NiColorA[4];
