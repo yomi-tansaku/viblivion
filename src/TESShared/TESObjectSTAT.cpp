@@ -6,6 +6,7 @@
 #include "Gamebryo2.0/CORELIBS/NiMain/NiTPointerMap.h"
 #include <malloc.h>
 #include <math.h>
+#include "TESShared/Sky/Skybox.h"
 #include "TESShared/TESFile.h"
 #include "TESShared/TESModelList.h"
 #include "TESShared/TESObjectREFR.h"
@@ -55,9 +56,12 @@ bool TESObjectSTAT::Load(TESFile* apFile)
         {
         case 'DIDE':
             {
-                char* pMessage = (char*)_alloca(apFile->GetChunkSize());
+                UInt32 uiSize = apFile->GetChunkSize();
+                char* pMessage = (char*)_alloca(uiSize);
                 apFile->GetChunkData(pMessage, 0x200);
                 SetFormEditorID(pMessage);
+                if (uiSize > 0 && uiSize <= 0x200 && pMessage[uiSize - 1] == '\0')
+                    Skybox::RegisterMarkerCandidate(this, pMessage);
             }
             break;
         case 'LDOM':

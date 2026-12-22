@@ -2,10 +2,14 @@
 #define TESSHARED_SKY_SKYBOX_H
 
 class NiNode;
+class TESForm;
 class TESObjectCELL;
 
 namespace Skybox
 {
+    // Records apForm as the SkyboxMarker base form if its EditorID matches "SkyboxMarker".
+    void RegisterMarkerCandidate(TESForm* apForm, const char* apEditorID);
+
     // Checks the current interior cell for a SkyboxMarker reference and loads
     // its 6-sided skybox into apSkyRoot whenever the cell changes. Cleans up on null or exterior.
     void UpdateForCell(TESObjectCELL* apInteriorCell, NiNode* apSkyRoot);

@@ -132,7 +132,7 @@ namespace
 
     TESObjectCELL* s_pLastCheckedCell = 0;
     TESObjectCELL* s_pActiveCell = 0;
-    TESForm* s_pCachedMarkerForm = 0;
+    TESForm* s_pMarkerForm = 0;
     NiPointer<NiNode> s_spSkyboxNode = 0;
 
     char ToLowerASCII(char ac)
@@ -244,64 +244,6 @@ namespace
 
         pFile->CloseTES();
         return bFound;
-    }
-
-    TESForm* FindMarkerBaseInCell(TESObjectCELL* apCell)
-    {
-        if (s_pCachedMarkerForm)
-            return s_pCachedMarkerForm;
-
-        // Placeable base forms (STAT, ACTI, MISC, etc.) do not override GetFormEditorID(),
-        // so they are never inserted into TESForm::allFormsByEditorID at runtime.
-        // Read unique non-Oblivion.esm base forms' EDID subrecords directly from their plugins.
-        BSSimpleList<TESObjectREFR*>* pRefList = apCell->GetRefList();
-        if (!pRefList)
-            return 0;
-
-        const size_t kMaxSeenBases = 512;
-        TESForm* apSeenBases[kMaxSeenBases];
-        size_t uiSeenCount = 0;
-        char acEditorID[kPathBufSize];
-
-        for (BSSimpleList<TESObjectREFR*>* pNode = pRefList; pNode; pNode = pNode->m_pkNext)
-        {
-            TESObjectREFR* pRef = pNode->m_item;
-            if (!pRef)
-                continue;
-            if ((pRef->GetFormFlags() & kFormFlagDeleted) != 0)
-                continue;
-
-            TESForm* pBase = pRef->GetObjectReference();
-            if (!pBase)
-                continue;
-
-            bool bAlreadySeen = false;
-            for (size_t i = 0; i < uiSeenCount; ++i)
-            {
-                if (apSeenBases[i] == pBase)
-                {
-                    bAlreadySeen = true;
-                    break;
-                }
-            }
-            if (bAlreadySeen)
-                continue;
-            if (uiSeenCount < kMaxSeenBases)
-                apSeenBases[uiSeenCount++] = pBase;
-
-            TESFile* pBaseFile = pBase->GetFile(-1);
-            if (!pBaseFile || !pBaseFile->GetFilename() || EqualsCI(pBaseFile->GetFilename(), "Oblivion.esm"))
-                continue;
-
-            if (ReadFormEditorID(pBase, acEditorID, sizeof(acEditorID)) &&
-                EqualsCI(acEditorID, kMarkerEditorID))
-            {
-                s_pCachedMarkerForm = pBase;
-                return pBase;
-            }
-        }
-
-        return 0;
     }
 
     NiPointer<NiSourceTexture> LoadFaceTexture(const char* apName, const char* apFace)
@@ -490,6 +432,14 @@ namespace
 
 namespace Skybox
 {
+    void RegisterMarkerCandidate(TESForm* apForm, const char* apEditorID)
+    {
+        if (!apForm || !apEditorID)
+            return;
+        if (EqualsCI(apEditorID, kMarkerEditorID))
+            s_pMarkerForm = apForm;
+    }
+
     void UpdateForCell(TESObjectCELL* apInteriorCell, NiNode* apSkyRoot)
     {
         if (!apInteriorCell || !apInteriorCell->GetInterior())
@@ -508,8 +458,7 @@ namespace Skybox
 
         s_pLastCheckedCell = apInteriorCell;
 
-        TESForm* pMarkerForm = FindMarkerBaseInCell(apInteriorCell);
-        if (!pMarkerForm)
+        if (!s_pMarkerForm)
             return;
 
         BSSimpleList<TESObjectREFR*>* pRefList = apInteriorCell->GetRefList();
@@ -526,7 +475,7 @@ namespace Skybox
                 continue;
             if ((pRef->GetFormFlags() & kFormFlagDeleted) != 0)
                 continue;
-            if (pRef->GetObjectReference() != pMarkerForm)
+            if (pRef->GetObjectReference() != s_pMarkerForm)
                 continue;
 
             if (ReadFormEditorID(pRef, acEditorID, sizeof(acEditorID)))
