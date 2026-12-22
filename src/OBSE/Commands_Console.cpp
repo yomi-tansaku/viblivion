@@ -11,6 +11,7 @@
 #include "OBSE/GameForms.h"
 #include "OBSE/GameObjects.h"
 #include "OBSE/Hooks_Gameplay.h"
+#include "TESShared/FileIO/BSFile.h"
 
 /* Print formatted string to Oblivion console
  * syntax: PrintToConsole fmtstring num1 num2 ...
@@ -120,22 +121,20 @@ bool Cmd_RunBatchScript_Execute(COMMAND_ARGS)
 		return true;
 	}
 
-	FILE	* src = NULL;
-	fopen_s(&src, fileName, "r");
-	if(src)
+	BSFile*	pFile = new BSFile(fileName, NiFile::READ_ONLY, 0x2800, false);
+	if (pFile && pFile->Open(false, false))
 	{
 		result = 1;
 
 		char	line[4096];
-		while(fgets(line, sizeof(line), src))
+		while (pFile->GetLine(line, static_cast<UInt32>(sizeof(line)), '\n'))
 		{
-			UInt32	lineLen = strlen(line);
-			if(lineLen > 1)	// skip empty lines
-			{
-				// strip the trailing newline (if we have one)
-				if(line[lineLen - 1] == '\n')
-					line[lineLen - 1] = 0;
+			size_t	lineLen = strlen(line);
+			while (lineLen > 0 && (line[lineLen - 1] == '\r' || line[lineLen - 1] == '\n'))
+				line[--lineLen] = 0;
 
+			if (lineLen > 1)	// skip empty lines
+			{
 				if (bRunOnRef)
 				{
 					if (!RunScriptLineOnREFR(line, thisObj, bSuppressOutput ? true : false))
@@ -148,9 +147,9 @@ bool Cmd_RunBatchScript_Execute(COMMAND_ARGS)
 				}
 			}
 		}
-
-		fclose(src);
 	}
+	if (pFile)
+		delete pFile;
 
 	return true;
 }
