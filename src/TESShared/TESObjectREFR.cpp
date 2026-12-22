@@ -3808,6 +3808,16 @@ void TESObjectREFR::UpdateEnableStateChildrenFlagsRecursive()
     } while (plist);
 }
 
+#ifdef VIBLIVION
+static thread_local const TESObjectREFR* s_pSeamLoad3DRef = 0;
+struct ScopedSeamLoad3D
+{
+    const TESObjectREFR* pPrev;
+    explicit ScopedSeamLoad3D(const TESObjectREFR* apRef) : pPrev(s_pSeamLoad3DRef) { s_pSeamLoad3DRef = apRef; }
+    ~ScopedSeamLoad3D() { s_pSeamLoad3DRef = pPrev; }
+};
+#endif
+
 // Name src: OR PDB.
 // FUNCTION PC1.2.1 0x004E4080 XB1.2.1 0x8221A098 PC1.2 0x004E4080 PC1.1 0x004DA3D0 PC1.0 0x004DA580 XB1.0 ?.
 NiAVObject* TESObjectREFR::Load3D()
@@ -3893,7 +3903,14 @@ NiAVObject* TESObjectREFR::Load3D()
             ExtraDataList* pExtraList = &m_Extra;
             if (GetTeleport() && GetTeleport()->GetTeleportCell())
                 GetTeleport()->GetTeleportCell()->SetLowestProcessToMiddleLow(true);
+#ifdef VIBLIVION
+            {
+                ScopedSeamLoad3D kGuard(this);
+                InitAnimation();
+            }
+#else
             InitAnimation();
+#endif
             float fphase = TESObjectREFR::GetScale();
             sp3D->SetScale(fphase);
             sp3D->UpdateNodeBound();
@@ -6630,7 +6647,7 @@ void TESObjectREFR::InitAnimation()
         if (panim)
             panim->Update(this, 0.0f, -1.0f);
 #ifdef VIBLIVION
-        if (this != pPlayer || pbipedAnim != pPlayer->GetBiped(true))
+        if (s_pSeamLoad3DRef != this && (this != pPlayer || pbipedAnim != pPlayer->GetBiped(true)))
             ((TESNPC*)pBase)->FixNPCNormals((Actor*)this);
 #endif
         break;

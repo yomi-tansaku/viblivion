@@ -2346,22 +2346,60 @@ static NiTransform SeamGetTransformToRoot(const NiAVObject* apObj, const NiAVObj
     return kOut;
 }
 
+struct SeamBox
+{
+    NiPoint3 kMin;
+    NiPoint3 kMax;
+};
+
+struct SeamBoneMat
+{
+    UInt32 uiBone;
+    float m[3][3];
+};
+
+struct SeamWriteEntry
+{
+    UInt32 uiVert;
+    NiPoint3 kNewBind;
+};
+
+struct SeamGridEntry
+{
+    int ix;
+    int iy;
+    int iz;
+    int iMesh;
+    UInt32 uiVert;
+    int iNext;
+};
+
+struct SeamScratch
+{
+    std::vector<float> vWeightSum;
+    std::vector<SeamGridEntry> vEntries;
+    std::vector<int> vHeads;
+    std::vector<int> vHits;
+};
+
 struct SeamMeshPose
 {
     NiTriBasedGeom* pGeom;
     const NiPoint3* pBindNorms;
+    bool bSkinned;
     std::vector<NiPoint3> vPos;
+    std::vector<SeamBoneMat> vBoneMats;
+    NiMatrix3 kFallbackScaled;
+    std::vector<SeamBox> vOverlapBoxes;
+    std::vector<int> vLinearIdx;
+    std::vector<NiMatrix3> vBindLinear;
     std::vector<NiPoint3> vNorm;
     std::vector<UInt8> vHasNorm;
-    std::vector<NiMatrix3> vBindLinear;
-    std::vector<bool> vWelded;
-    std::vector<NiPoint3> vPendingBindNorm;
-    std::vector<bool> vDirty;
+    std::vector<SeamWriteEntry> vDirtyWrites;
     NiPoint3 kMin;
     NiPoint3 kMax;
-    bool bAnyDirty;
 
-    SeamMeshPose() : pGeom(0), pBindNorms(0), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO), bAnyDirty(false) {}
+    SeamMeshPose() : pGeom(0), pBindNorms(0), bSkinned(false), kFallbackScaled(NiMatrix3::ZERO), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO) {}
 };
 
 static inline bool SeamIsFinite(const NiPoint3& arV)
@@ -2369,32 +2407,61 @@ static inline bool SeamIsFinite(const NiPoint3& arV)
     return (arV.x - arV.x) == 0.0f && (arV.y - arV.y) == 0.0f && (arV.z - arV.z) == 0.0f;
 }
 
+static inline bool SeamGetLinearMatrix(const SeamMeshPose& arPose, UInt32 uiVert, int& arSlot, const NiMatrix3*& arpMat)
+{
+    if (!arPose.bSkinned)
+    {
+        if (uiVert >= arPose.vHasNorm.size())
+            return false;
+        arSlot = (int)uiVert;
+        arpMat = &arPose.kFallbackScaled;
+        return true;
+    }
+    int iSlot = arPose.vLinearIdx[uiVert];
+    if (iSlot < 0 || (size_t)iSlot >= arPose.vBindLinear.size())
+        return false;
+    arSlot = iSlot;
+    arpMat = &arPose.vBindLinear[iSlot];
+    return true;
+}
+
 static bool SeamGetPosedNormal(SeamMeshPose& arPose, UInt32 uiVert, NiPoint3& arOut)
 {
-    if (!arPose.vHasNorm[uiVert])
+    int iSlot = -1;
+    const NiMatrix3* pMat = 0;
+    if (!SeamGetLinearMatrix(arPose, uiVert, iSlot, pMat))
+        return false;
+    if (!arPose.vHasNorm[iSlot])
     {
         NiMatrix3 kInv;
-        if (!arPose.vBindLinear[uiVert].Inverse(kInv))
+        if (!pMat->Inverse(kInv))
         {
-            arPose.vHasNorm[uiVert] = 2;
+            arPose.vHasNorm[iSlot] = 2;
             return false;
         }
         NiPoint3 kN = kInv.Transpose() * arPose.pBindNorms[uiVert];
         if (kN.Unitize() == 0.0f || !SeamIsFinite(kN))
         {
-            arPose.vHasNorm[uiVert] = 2;
+            arPose.vHasNorm[iSlot] = 2;
             return false;
         }
-        arPose.vNorm[uiVert] = kN;
-        arPose.vHasNorm[uiVert] = 1;
+        arPose.vNorm[iSlot] = kN;
+        arPose.vHasNorm[iSlot] = 1;
     }
-    if (arPose.vHasNorm[uiVert] != 1)
+    if (arPose.vHasNorm[iSlot] != 1)
         return false;
-    arOut = arPose.vNorm[uiVert];
+    arOut = arPose.vNorm[iSlot];
     return true;
 }
 
-static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, bool abWritable, SeamMeshPose& arOut)
+static inline void SeamReadMatrix3(const NiMatrix3& arSrc, float aDst[3][3])
+{
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            aDst[r][c] = arSrc.GetEntry(r, c);
+}
+
+static bool SeamBuildMeshPositions(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, SeamMeshPose& arOut, SeamScratch& arScratch)
 {
     NiGeometryData* pData = apGeom ? apGeom->GetModelData() : 0;
     if (!pData)
@@ -2408,21 +2475,13 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
     arOut.pGeom = apGeom;
     arOut.pBindNorms = pNorms;
     arOut.vPos.resize(uiVerts);
-    arOut.vNorm.resize(uiVerts);
-    arOut.vBindLinear.resize(uiVerts);
-    if (abWritable)
-    {
-        arOut.vWelded.assign(uiVerts, false);
-        arOut.vPendingBindNorm.assign(uiVerts, NiPoint3::ZERO);
-        arOut.vDirty.assign(uiVerts, false);
-    }
-    else
-    {
-        arOut.vWelded.clear();
-        arOut.vPendingBindNorm.clear();
-        arOut.vDirty.clear();
-    }
-    arOut.bAnyDirty = false;
+    arOut.vBoneMats.clear();
+    arOut.vOverlapBoxes.clear();
+    arOut.vLinearIdx.clear();
+    arOut.vBindLinear.clear();
+    arOut.vNorm.clear();
+    arOut.vHasNorm.clear();
+    arOut.vDirtyWrites.clear();
 
     NiSkinInstance* pSkin = apGeom->GetSkinInstance();
     NiSkinData* pSkinData = pSkin ? pSkin->GetSkinData() : 0;
@@ -2430,21 +2489,25 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
 
     if (pSkinData && ppBones && pSkinData->GetBoneCount() && pSkinData->GetBoneData())
     {
-        arOut.vHasNorm.assign(uiVerts, 0);
-        std::vector<float> vWeightSum(uiVerts, 0.0f);
-        for (UInt32 v = 0; v < uiVerts; v++)
-        {
-            arOut.vPos[v] = NiPoint3::ZERO;
-            arOut.vBindLinear[v] = NiMatrix3::ZERO;
-        }
+        arOut.bSkinned = true;
+        arOut.vPos.assign(uiVerts, NiPoint3::ZERO);
+        arScratch.vWeightSum.assign(uiVerts, 0.0f);
         const UInt32 uiBones = pSkinData->GetBoneCount();
         const NiSkinData::BoneData* pBoneData = pSkinData->GetBoneData();
+        arOut.vBoneMats.reserve(uiBones);
         for (UInt32 b = 0; b < uiBones; b++)
         {
             if (!ppBones[b] || !pBoneData[b].m_usVerts || !pBoneData[b].m_pkBoneVertData)
                 continue;
             NiTransform kSkinToRoot = SeamGetTransformToRoot(ppBones[b], apRoot) * pBoneData[b].m_kSkinToBone;
             NiMatrix3 kScaledRot = kSkinToRoot.m_Rotate * kSkinToRoot.m_fScale;
+            SeamBoneMat kBM;
+            kBM.uiBone = b;
+            SeamReadMatrix3(kScaledRot, kBM.m);
+            arOut.vBoneMats.push_back(kBM);
+
+            const float (*m)[3] = kBM.m;
+            const NiPoint3& kT = kSkinToRoot.m_Translate;
             const NiSkinData::BoneVertData* pBVD = pBoneData[b].m_pkBoneVertData;
             for (UInt32 j = 0; j < pBoneData[b].m_usVerts; j++)
             {
@@ -2452,34 +2515,46 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
                 if (v >= uiVerts)
                     continue;
                 float fW = pBVD[j].m_fWeight;
-                NiPoint3 kP = kScaledRot * pVerts[v] + kSkinToRoot.m_Translate;
-                arOut.vPos[v] += kP * fW;
-                arOut.vBindLinear[v] = arOut.vBindLinear[v] + kScaledRot * fW;
-                vWeightSum[v] += fW;
+                const NiPoint3& kV = pVerts[v];
+                NiPoint3& kOut = arOut.vPos[v];
+                kOut.x += (m[0][0] * kV.x + m[0][1] * kV.y + m[0][2] * kV.z + kT.x) * fW;
+                kOut.y += (m[1][0] * kV.x + m[1][1] * kV.y + m[1][2] * kV.z + kT.y) * fW;
+                kOut.z += (m[2][0] * kV.x + m[2][1] * kV.y + m[2][2] * kV.z + kT.z) * fW;
+                arScratch.vWeightSum[v] += fW;
             }
         }
         NiTransform kFallback = SeamGetTransformToRoot(apGeom, apRoot);
-        NiMatrix3 kFallbackScaled = kFallback.m_Rotate * kFallback.m_fScale;
+        arOut.kFallbackScaled = kFallback.m_Rotate * kFallback.m_fScale;
+        float fb[3][3];
+        SeamReadMatrix3(arOut.kFallbackScaled, fb);
+        const NiPoint3& kFT = kFallback.m_Translate;
+        arOut.vLinearIdx.assign(uiVerts, -1);
         for (UInt32 v = 0; v < uiVerts; v++)
         {
-            if (vWeightSum[v] <= 1e-6f)
+            if (arScratch.vWeightSum[v] <= 1e-6f)
             {
-                arOut.vPos[v] = kFallbackScaled * pVerts[v] + kFallback.m_Translate;
-                arOut.vBindLinear[v] = kFallbackScaled;
+                const NiPoint3& kV = pVerts[v];
+                arOut.vPos[v].x = fb[0][0] * kV.x + fb[0][1] * kV.y + fb[0][2] * kV.z + kFT.x;
+                arOut.vPos[v].y = fb[1][0] * kV.x + fb[1][1] * kV.y + fb[1][2] * kV.z + kFT.y;
+                arOut.vPos[v].z = fb[2][0] * kV.x + fb[2][1] * kV.y + fb[2][2] * kV.z + kFT.z;
+                arOut.vLinearIdx[v] = -2;
             }
         }
     }
     else
     {
-        arOut.vHasNorm.resize(uiVerts);
+        arOut.bSkinned = false;
         NiTransform kToRoot = SeamGetTransformToRoot(apGeom, apRoot);
-        NiMatrix3 kScaledRot = kToRoot.m_Rotate * kToRoot.m_fScale;
+        arOut.kFallbackScaled = kToRoot.m_Rotate * kToRoot.m_fScale;
+        float m[3][3];
+        SeamReadMatrix3(arOut.kFallbackScaled, m);
+        const NiPoint3& kT = kToRoot.m_Translate;
         for (UInt32 v = 0; v < uiVerts; v++)
         {
-            arOut.vPos[v] = kScaledRot * pVerts[v] + kToRoot.m_Translate;
-            arOut.vBindLinear[v] = kScaledRot;
-            arOut.vNorm[v] = kToRoot.m_Rotate * pNorms[v];
-            arOut.vHasNorm[v] = (arOut.vNorm[v].Unitize() > 0.0f && SeamIsFinite(arOut.vNorm[v])) ? 1 : 2;
+            const NiPoint3& kV = pVerts[v];
+            arOut.vPos[v].x = m[0][0] * kV.x + m[0][1] * kV.y + m[0][2] * kV.z + kT.x;
+            arOut.vPos[v].y = m[1][0] * kV.x + m[1][1] * kV.y + m[1][2] * kV.z + kT.y;
+            arOut.vPos[v].z = m[2][0] * kV.x + m[2][1] * kV.y + m[2][2] * kV.z + kT.z;
         }
     }
 
@@ -2491,6 +2566,95 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
         arOut.kMax = SeamMaxPt(arOut.kMax, arOut.vPos[v]);
     }
     return true;
+}
+
+static bool SeamPointInAnyBox(const NiPoint3& arP, const std::vector<SeamBox>& arBoxes)
+{
+    for (size_t i = 0; i < arBoxes.size(); i++)
+        if (SeamPointInBox(arP, arBoxes[i].kMin, arBoxes[i].kMax))
+            return true;
+    return false;
+}
+
+static void SeamBuildMeshLinear(SeamMeshPose& arPose)
+{
+    if (arPose.vOverlapBoxes.empty())
+    {
+        std::vector<SeamBoneMat>().swap(arPose.vBoneMats);
+        return;
+    }
+    const UInt32 uiVerts = (UInt32)arPose.vPos.size();
+    if (!arPose.bSkinned)
+    {
+        arPose.vNorm.resize(uiVerts);
+        arPose.vHasNorm.assign(uiVerts, 0);
+        return;
+    }
+
+    std::vector<UInt32> vFallbackVerts;
+    UInt32 uiWeightedSlots = 0;
+    for (UInt32 v = 0; v < uiVerts; v++)
+    {
+        if (!SeamPointInAnyBox(arPose.vPos[v], arPose.vOverlapBoxes))
+            continue;
+        if (arPose.vLinearIdx[v] == -1)
+            arPose.vLinearIdx[v] = (int)(uiWeightedSlots++);
+        else if (arPose.vLinearIdx[v] == -2)
+            vFallbackVerts.push_back(v);
+    }
+
+    arPose.vBindLinear.reserve(uiWeightedSlots + vFallbackVerts.size());
+    if (uiWeightedSlots > 0)
+    {
+        struct SeamMatAccum { float m[3][3]; };
+        SeamMatAccum kZero;
+        memset(kZero.m, 0, sizeof(kZero.m));
+        std::vector<SeamMatAccum> vAccum(uiWeightedSlots, kZero);
+
+        NiSkinInstance* pSkin = arPose.pGeom->GetSkinInstance();
+        NiSkinData* pSkinData = pSkin ? pSkin->GetSkinData() : 0;
+        const NiSkinData::BoneData* pBoneData = pSkinData ? pSkinData->GetBoneData() : 0;
+        if (pBoneData)
+        {
+            for (size_t i = 0; i < arPose.vBoneMats.size(); i++)
+            {
+                const SeamBoneMat& rBM = arPose.vBoneMats[i];
+                const NiSkinData::BoneData& rBD = pBoneData[rBM.uiBone];
+                const NiSkinData::BoneVertData* pBVD = rBD.m_pkBoneVertData;
+                const float (*m)[3] = rBM.m;
+                for (UInt32 j = 0; j < rBD.m_usVerts; j++)
+                {
+                    UInt32 v = pBVD[j].m_usVert;
+                    if (v >= uiVerts)
+                        continue;
+                    int iSlot = arPose.vLinearIdx[v];
+                    if (iSlot < 0)
+                        continue;
+                    float fW = pBVD[j].m_fWeight;
+                    float (*dst)[3] = vAccum[iSlot].m;
+                    dst[0][0] += m[0][0] * fW; dst[0][1] += m[0][1] * fW; dst[0][2] += m[0][2] * fW;
+                    dst[1][0] += m[1][0] * fW; dst[1][1] += m[1][1] * fW; dst[1][2] += m[1][2] * fW;
+                    dst[2][0] += m[2][0] * fW; dst[2][1] += m[2][1] * fW; dst[2][2] += m[2][2] * fW;
+                }
+            }
+        }
+
+        arPose.vBindLinear.resize(uiWeightedSlots);
+        for (UInt32 s = 0; s < uiWeightedSlots; s++)
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    arPose.vBindLinear[s].SetEntry(r, c, vAccum[s].m[r][c]);
+    }
+
+    for (size_t i = 0; i < vFallbackVerts.size(); i++)
+    {
+        arPose.vLinearIdx[vFallbackVerts[i]] = (int)arPose.vBindLinear.size();
+        arPose.vBindLinear.push_back(arPose.kFallbackScaled);
+    }
+
+    arPose.vNorm.resize(arPose.vBindLinear.size());
+    arPose.vHasNorm.assign(arPose.vBindLinear.size(), 0);
+    std::vector<SeamBoneMat>().swap(arPose.vBoneMats);
 }
 
 static int SeamTierFromName(const char* apcName, bool abAllowHeadParts)
@@ -2587,16 +2751,6 @@ static bool SeamBoxesOverlap(const SeamMeshPose& arA, const SeamMeshPose& arB, f
         && arA.kMax.z + afTol >= arB.kMin.z && arA.kMin.z - afTol <= arB.kMax.z;
 }
 
-struct SeamGridEntry
-{
-    int ix;
-    int iy;
-    int iz;
-    int iMesh;
-    UInt32 uiVert;
-    int iNext;
-};
-
 static inline bool SeamGridCoord(float afVal, float afInvCell, int& arCoord)
 {
     float fScaled = afVal * afInvCell;
@@ -2636,7 +2790,30 @@ static inline void SeamGatherCellHits(
             }
 }
 
-static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
+static void SeamMarkOverlapBoxes(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
+{
+    if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
+        return;
+    const float fInsertMargin = afTol + 1e-3f;
+    const NiPoint3 kTolPad(afTol, afTol, afTol);
+    const NiPoint3 kInsPad(fInsertMargin, fInsertMargin, fInsertMargin);
+    for (size_t d = 0; d < arDstTier.size(); d++)
+    {
+        SeamMeshPose& rDst = arDstTier[d];
+        for (size_t s = 0; s < arSrcTier.size(); s++)
+        {
+            SeamMeshPose& rSrc = arSrcTier[s];
+            if (!SeamBoxesOverlap(rSrc, rDst, afTol))
+                continue;
+            SeamBox kDstBox = { SeamMaxPt(rDst.kMin, rSrc.kMin - kTolPad), SeamMinPt(rDst.kMax, rSrc.kMax + kTolPad) };
+            SeamBox kSrcBox = { kDstBox.kMin - kInsPad, kDstBox.kMax + kInsPad };
+            rSrc.vOverlapBoxes.push_back(kSrcBox);
+            rDst.vOverlapBoxes.push_back(kDstBox);
+        }
+    }
+}
+
+static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol, SeamScratch& arScratch)
 {
     if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
         return;
@@ -2648,13 +2825,15 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
     const NiPoint3 kInsPad(fInsertMargin, fInsertMargin, fInsertMargin);
     const float fInvCell = 1.0f / afTol;
 
-    std::vector<SeamGridEntry> vEntries;
-    std::vector<int> vHeads;
-    std::vector<int> vHits;
+    std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
+    std::vector<int>& vHeads = arScratch.vHeads;
+    std::vector<int>& vHits = arScratch.vHits;
 
     for (size_t d = 0; d < arDstTier.size(); d++)
     {
         SeamMeshPose& rDst = arDstTier[d];
+        if (rDst.vOverlapBoxes.empty())
+            continue;
         bool bHasQueryBox = false;
         NiPoint3 kQueryMin = NiPoint3::ZERO;
         NiPoint3 kQueryMax = NiPoint3::ZERO;
@@ -2716,8 +2895,6 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
         const UInt32 uiDstVerts = (UInt32)rDst.vPos.size();
         for (UInt32 u = 0; u < uiDstVerts; u++)
         {
-            if (rDst.vWelded[u])
-                continue;
             const NiPoint3& kP = rDst.vPos[u];
             if (!SeamPointInBox(kP, kQueryMin, kQueryMax))
                 continue;
@@ -2760,25 +2937,27 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             if (kSrcNorm.Unitize() == 0.0f || !SeamIsFinite(kSrcNorm))
                 continue;
 
+            int iDstSlot = -1;
+            const NiMatrix3* pDstMat = 0;
+            if (!SeamGetLinearMatrix(rDst, u, iDstSlot, pDstMat))
+                continue;
             NiMatrix3 kDstInv;
-            if (!rDst.vBindLinear[u].Inverse(kDstInv))
+            if (!pDstMat->Inverse(kDstInv))
                 continue;
 
-            rDst.vWelded[u] = true;
             NiPoint3 kDstNorm;
             if (SeamGetPosedNormal(rDst, u, kDstNorm) && kSrcNorm.Dot(kDstNorm) >= 0.9999f)
                 continue;
 
             // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
-            NiPoint3 kNewBind = rDst.vBindLinear[u].Transpose() * kSrcNorm;
+            NiPoint3 kNewBind = pDstMat->Transpose() * kSrcNorm;
             if (kNewBind.Unitize() == 0.0f || !SeamIsFinite(kNewBind))
                 continue;
 
-            rDst.vNorm[u] = kSrcNorm;
-            rDst.vHasNorm[u] = 1;
-            rDst.vPendingBindNorm[u] = kNewBind;
-            rDst.vDirty[u] = true;
-            rDst.bAnyDirty = true;
+            rDst.vNorm[iDstSlot] = kSrcNorm;
+            rDst.vHasNorm[iDstSlot] = 1;
+            SeamWriteEntry kWrite = { u, kNewBind };
+            rDst.vDirtyWrites.push_back(kWrite);
         }
     }
 }
@@ -2862,7 +3041,7 @@ static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
 
 static void SeamCommitMeshPose(SeamMeshPose& arPose)
 {
-    if (!arPose.bAnyDirty || !arPose.pGeom)
+    if (arPose.vDirtyWrites.empty() || !arPose.pGeom)
         return;
     NiTriBasedGeom* pGeom = arPose.pGeom;
     NiGeometryData* pData = pGeom->GetModelData();
@@ -2979,12 +3158,13 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
     }
 
     NiPoint3* pNorms = pData->GetNormals();
-    for (UInt32 u = 0; u < uiVerts; u++)
+    for (size_t w = 0; w < arPose.vDirtyWrites.size(); w++)
     {
-        if (!arPose.vDirty[u])
+        const UInt32 u = arPose.vDirtyWrites[w].uiVert;
+        if (u >= uiVerts)
             continue;
         NiPoint3 kOldNorm = pNorms[u];
-        NiPoint3 kNewNorm = arPose.vPendingBindNorm[u];
+        const NiPoint3 kNewNorm = arPose.vDirtyWrites[w].kNewBind;
         pNorms[u] = kNewNorm;
         if (bUpdateTBN && pTan)
         {
@@ -3061,49 +3241,56 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
         bPairLowerFoot,
         bPairLowerFoot
     };
-    const bool bWriteTier[SEAM_TIER_COUNT] = {
-        false,
-        bPairHeadUpper,
-        bPairUpperArms,
-        bPairArmsHand || bPairUpperHand,
-        false,
-        bPairLowerFoot
-    };
-
+    SeamScratch kScratch;
     std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
     for (int t = 0; t < SEAM_TIER_COUNT; t++)
     {
         if (!bNeedTier[t])
             continue;
+        aTiers[t].reserve(aRawGeoms[t].size());
         for (size_t i = 0; i < aRawGeoms[t].size(); i++)
         {
-            SeamMeshPose kPose;
-            if (SeamBuildMeshPose(aRawGeoms[t][i], p3D, bWriteTier[t], kPose))
-                aTiers[t].push_back(kPose);
+            aTiers[t].push_back(SeamMeshPose());
+            if (!SeamBuildMeshPositions(aRawGeoms[t][i], p3D, aTiers[t].back(), kScratch))
+                aTiers[t].pop_back();
         }
     }
+
+    // Mark per-pair overlap boxes first so bone normal matrices are built only for seam-vicinity vertices.
+    if (bPairHeadUpper)
+        SeamMarkOverlapBoxes(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
+    if (bPairUpperArms)
+        SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
+    if (bPairArmsHand)
+        SeamMarkOverlapBoxes(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
+    else if (bPairUpperHand)
+        SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
+    if (bPairLowerFoot)
+        SeamMarkOverlapBoxes(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
+
+    for (int t = 0; t < SEAM_TIER_COUNT; t++)
+        for (size_t i = 0; i < aTiers[t].size(); i++)
+            SeamBuildMeshLinear(aTiers[t][i]);
 
     // Strictly descending one-way propagation on seam-vicinity vertices only:
     //   Head -> UpperBody -> Arms -> Hand (UpperBody -> Hand only when no Arms mesh exists)
     //   LowerBody -> Foot
     // Head, Ears, and LowerBody are never modified.
     if (bPairHeadUpper)
-        SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
+        SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f, kScratch);
     if (bPairUpperArms)
-        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
+        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f, kScratch);
     if (bPairArmsHand)
-        SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
+        SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f, kScratch);
     else if (bPairUpperHand)
-        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
+        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f, kScratch);
     if (bPairLowerFoot)
-        SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
+        SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f, kScratch);
 
     static const int aiWriteTiers[] = { SEAM_UPPER_BODY, SEAM_ARMS, SEAM_HAND, SEAM_FOOT };
     for (size_t w = 0; w < sizeof(aiWriteTiers) / sizeof(aiWriteTiers[0]); w++)
     {
         int t = aiWriteTiers[w];
-        if (!bWriteTier[t])
-            continue;
         for (size_t i = 0; i < aTiers[t].size(); i++)
             SeamCommitMeshPose(aTiers[t][i]);
     }
