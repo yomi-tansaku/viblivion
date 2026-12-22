@@ -47,6 +47,7 @@
 #include "Gamebryo2.0/CORELIBS/NiMain/NiRenderer.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiTriShapeData.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiTriStripsData.h"
+#include "RenderThread.h"
 #endif
 #include "Gamebryo2.0/CORELIBS/NiMain/NiLines.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
@@ -3346,6 +3347,9 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         spPPClone->fForcedDarkness = pPP->fForcedDarkness;
         spPPClone->uiReferenceID = pPP->uiReferenceID;
     }
+
+    // Wait for any in-flight render-thread frame before swapping live data, skin, buffers, or TBN arrays.
+    RenderThreadTouch(RT_TOUCH_GENERAL);
 
     if (spDataCopy)
     {
