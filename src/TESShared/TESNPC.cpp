@@ -2374,12 +2374,25 @@ struct SeamGridEntry
     int iNext;
 };
 
+struct SeamEdgeEntry
+{
+    UInt32 uiA;
+    UInt32 uiB;
+    UInt8 ucCount;
+    int iNext;
+};
+
 struct SeamScratch
 {
     std::vector<float> vWeightSum;
     std::vector<SeamGridEntry> vEntries;
     std::vector<int> vHeads;
     std::vector<int> vHits;
+    std::vector<UInt32> vKeptTris;
+    std::vector<int> vCanon;
+    std::vector<UInt8> vCanonBnd;
+    std::vector<SeamEdgeEntry> vEdges;
+    std::vector<int> vEdgeHeads;
 };
 
 struct SeamMeshPose
@@ -2387,6 +2400,7 @@ struct SeamMeshPose
     NiTriBasedGeom* pGeom;
     const NiPoint3* pBindNorms;
     bool bSkinned;
+    bool bHasBoundary;
     std::vector<NiPoint3> vPos;
     std::vector<SeamBoneMat> vBoneMats;
     NiMatrix3 kFallbackScaled;
@@ -2395,11 +2409,12 @@ struct SeamMeshPose
     std::vector<NiMatrix3> vBindLinear;
     std::vector<NiPoint3> vNorm;
     std::vector<UInt8> vHasNorm;
+    std::vector<UInt8> vIsBoundary;
     std::vector<SeamWriteEntry> vDirtyWrites;
     NiPoint3 kMin;
     NiPoint3 kMax;
 
-    SeamMeshPose() : pGeom(0), pBindNorms(0), bSkinned(false), kFallbackScaled(NiMatrix3::ZERO), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO) {}
+    SeamMeshPose() : pGeom(0), pBindNorms(0), bSkinned(false), bHasBoundary(false), kFallbackScaled(NiMatrix3::ZERO), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO) {}
 };
 
 static inline bool SeamIsFinite(const NiPoint3& arV)
@@ -2481,6 +2496,8 @@ static bool SeamBuildMeshPositions(NiTriBasedGeom* apGeom, const NiAVObject* apR
     arOut.vBindLinear.clear();
     arOut.vNorm.clear();
     arOut.vHasNorm.clear();
+    arOut.bHasBoundary = false;
+    arOut.vIsBoundary.clear();
     arOut.vDirtyWrites.clear();
 
     NiSkinInstance* pSkin = apGeom->GetSkinInstance();
@@ -2790,6 +2807,217 @@ static inline void SeamGatherCellHits(
             }
 }
 
+static inline size_t SeamNextPow2(size_t auiMin)
+{
+    size_t uiBuckets = 64;
+    while (uiBuckets < auiMin && uiBuckets < (size_t)(1u << 20))
+        uiBuckets <<= 1;
+    return uiBuckets;
+}
+
+static inline void SeamAddEdge(std::vector<SeamEdgeEntry>& arEdges, std::vector<int>& arHeads, UInt32 auiMask, UInt32 auiA, UInt32 auiB)
+{
+    if (auiA == auiB)
+        return;
+    if (auiA > auiB)
+    {
+        UInt32 uiTmp = auiA;
+        auiA = auiB;
+        auiB = uiTmp;
+    }
+    UInt32 uiH = ((auiA * 73856093u) ^ (auiB * 19349663u)) & auiMask;
+    for (int e = arHeads[uiH]; e >= 0; e = arEdges[e].iNext)
+    {
+        if (arEdges[e].uiA == auiA && arEdges[e].uiB == auiB)
+        {
+            if (arEdges[e].ucCount < 2)
+                arEdges[e].ucCount++;
+            return;
+        }
+    }
+    SeamEdgeEntry kE = { auiA, auiB, 1, arHeads[uiH] };
+    arHeads[uiH] = (int)arEdges.size();
+    arEdges.push_back(kE);
+}
+
+static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
+{
+    arPose.bHasBoundary = false;
+    arPose.vIsBoundary.clear();
+    if (arPose.vOverlapBoxes.empty() || !arPose.pGeom)
+        return;
+    NiGeometryData* pData = arPose.pGeom->GetModelData();
+    if (!pData)
+        return;
+    const UInt32 uiVerts = pData->GetVertexCount();
+    const NiPoint3* pBindVerts = pData->GetVertices();
+    if (!uiVerts || !pBindVerts)
+        return;
+
+    const bool bIsShape = pData->IsKindOf(&NiTriShapeData::ms_RTTI);
+    const bool bIsStrips = !bIsShape && pData->IsKindOf(&NiTriStripsData::ms_RTTI);
+    if (!bIsShape && !bIsStrips)
+        return;
+
+    // Pad overlap boxes slightly so UV-split twins near a rim stay included with all incident triangles.
+    const NiPoint3 kTriPad(0.01f, 0.01f, 0.01f);
+    std::vector<int>& vCanon = arScratch.vCanon;
+    vCanon.assign(uiVerts, -1);
+    for (UInt32 v = 0; v < uiVerts; v++)
+    {
+        const NiPoint3& kP = arPose.vPos[v];
+        for (size_t i = 0; i < arPose.vOverlapBoxes.size(); i++)
+        {
+            if (SeamPointInBox(kP, arPose.vOverlapBoxes[i].kMin - kTriPad, arPose.vOverlapBoxes[i].kMax + kTriPad))
+            {
+                vCanon[v] = -2;
+                break;
+            }
+        }
+    }
+
+    std::vector<UInt32>& vKeptTris = arScratch.vKeptTris;
+    vKeptTris.clear();
+    if (bIsShape)
+    {
+        const NiTriShapeData* pShape = (const NiTriShapeData*)pData;
+        const UInt16* pTris = pShape->GetTriList();
+        const UInt32 uiTriCount = pShape->GetTriangleCount();
+        if (!pTris || uiTriCount * 3 > pShape->GetTriListLength())
+            return;
+        for (UInt32 t = 0; t < uiTriCount; t++)
+        {
+            UInt32 i0 = pTris[t * 3];
+            UInt32 i1 = pTris[t * 3 + 1];
+            UInt32 i2 = pTris[t * 3 + 2];
+            if (i0 >= uiVerts || i1 >= uiVerts || i2 >= uiVerts || i0 == i1 || i1 == i2 || i0 == i2)
+                continue;
+            if (vCanon[i0] != -2 && vCanon[i1] != -2 && vCanon[i2] != -2)
+                continue;
+            vKeptTris.push_back(i0);
+            vKeptTris.push_back(i1);
+            vKeptTris.push_back(i2);
+        }
+    }
+    else
+    {
+        const NiTriStripsData* pStrips = (const NiTriStripsData*)pData;
+        const UInt16 uiStrips = pStrips->GetStripCount();
+        const UInt16* pLens = pStrips->GetStripLengths();
+        const UInt16* pLists = pStrips->GetStripLists();
+        if (!uiStrips || !pLens || !pLists)
+            return;
+        UInt32 uiOffset = 0;
+        for (UInt16 s = 0; s < uiStrips; s++)
+        {
+            UInt16 uiLen = pLens[s];
+            for (UInt16 k = 0; k + 2 < uiLen; k++)
+            {
+                UInt32 i0 = pLists[uiOffset + k];
+                UInt32 i1 = pLists[uiOffset + k + 1];
+                UInt32 i2 = pLists[uiOffset + k + 2];
+                if (i0 >= uiVerts || i1 >= uiVerts || i2 >= uiVerts || i0 == i1 || i1 == i2 || i0 == i2)
+                    continue;
+                if (vCanon[i0] != -2 && vCanon[i1] != -2 && vCanon[i2] != -2)
+                    continue;
+                vKeptTris.push_back(i0);
+                vKeptTris.push_back(i1);
+                vKeptTris.push_back(i2);
+            }
+            uiOffset += uiLen;
+        }
+    }
+
+    arPose.vIsBoundary.assign(uiVerts, 0);
+    arPose.bHasBoundary = true;
+    if (vKeptTris.empty())
+        return;
+
+    // Canonicalize coincident bind-space vertices so internal UV seams count as 2-face edges, not open rims.
+    const float fInvCell = 1000.0f;
+    const float fCoincSqr = 1e-8f;
+    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() * 2);
+    const UInt32 uiMask = (UInt32)(uiBuckets - 1);
+    std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
+    std::vector<int>& vHeads = arScratch.vHeads;
+    std::vector<int>& vHits = arScratch.vHits;
+    vEntries.clear();
+    vHeads.assign(uiBuckets, -1);
+
+    UInt32 uiNextCanon = 0;
+    for (size_t i = 0; i < vKeptTris.size(); i++)
+    {
+        UInt32 v = vKeptTris[i];
+        if (vCanon[v] >= 0)
+            continue;
+        const NiPoint3& kBP = pBindVerts[v];
+        int ix, iy, iz;
+        if (!SeamGridCoord(kBP.x, fInvCell, ix)
+            || !SeamGridCoord(kBP.y, fInvCell, iy)
+            || !SeamGridCoord(kBP.z, fInvCell, iz))
+        {
+            vCanon[v] = (int)(uiNextCanon++);
+            continue;
+        }
+        int iFound = -1;
+        SeamGatherCellHits(vEntries, vHeads, uiMask, kBP, fInvCell, vHits);
+        for (size_t h = 0; h < vHits.size(); h++)
+        {
+            const SeamGridEntry& rE = vEntries[vHits[h]];
+            if ((pBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
+            {
+                iFound = rE.iMesh;
+                break;
+            }
+        }
+        if (iFound < 0)
+        {
+            iFound = (int)(uiNextCanon++);
+            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiMask;
+            SeamGridEntry kE = { ix, iy, iz, iFound, v, vHeads[uiH] };
+            vHeads[uiH] = (int)vEntries.size();
+            vEntries.push_back(kE);
+        }
+        vCanon[v] = iFound;
+    }
+
+    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size() * 2);
+    const UInt32 uiEdgeMask = (UInt32)(uiEdgeBuckets - 1);
+    std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
+    std::vector<int>& vEdgeHeads = arScratch.vEdgeHeads;
+    vEdges.clear();
+    vEdgeHeads.assign(uiEdgeBuckets, -1);
+    for (size_t i = 0; i < vKeptTris.size(); i += 3)
+    {
+        UInt32 c0 = (UInt32)vCanon[vKeptTris[i]];
+        UInt32 c1 = (UInt32)vCanon[vKeptTris[i + 1]];
+        UInt32 c2 = (UInt32)vCanon[vKeptTris[i + 2]];
+        if (c0 == c1 || c1 == c2 || c0 == c2)
+            continue;
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c0, c1);
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c1, c2);
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c2, c0);
+    }
+
+    std::vector<UInt8>& vCanonBnd = arScratch.vCanonBnd;
+    vCanonBnd.assign(uiNextCanon, 0);
+    for (size_t e = 0; e < vEdges.size(); e++)
+    {
+        if (vEdges[e].ucCount == 1)
+        {
+            vCanonBnd[vEdges[e].uiA] = 1;
+            vCanonBnd[vEdges[e].uiB] = 1;
+        }
+    }
+
+    for (size_t i = 0; i < vKeptTris.size(); i++)
+    {
+        UInt32 v = vKeptTris[i];
+        if (vCanon[v] >= 0 && vCanonBnd[vCanon[v]] && SeamPointInAnyBox(arPose.vPos[v], arPose.vOverlapBoxes))
+            arPose.vIsBoundary[v] = 1;
+    }
+}
+
 static void SeamMarkOverlapBoxes(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
 {
     if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
@@ -2898,22 +3126,36 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             const NiPoint3& kP = rDst.vPos[u];
             if (!SeamPointInBox(kP, kQueryMin, kQueryMax))
                 continue;
+            if (rDst.bHasBoundary && !rDst.vIsBoundary[u])
+                continue;
 
-            float fBestSqr = fTolSqr;
-            int iBestMesh = -1;
-            UInt32 uiBestVert = 0;
+            float fBestBndSqr = fTolSqr;
+            int iBestBndMesh = -1;
+            UInt32 uiBestBndVert = 0;
+            float fBestAnySqr = fTolSqr;
+            int iBestAnyMesh = -1;
+            UInt32 uiBestAnyVert = 0;
             SeamGatherCellHits(vEntries, vHeads, uiMask, kP, fInvCell, vHits);
             for (size_t h = 0; h < vHits.size(); h++)
             {
                 const SeamGridEntry& rE = vEntries[vHits[h]];
-                float fDistSqr = (kP - arSrcTier[rE.iMesh].vPos[rE.uiVert]).SqrLength();
-                if (fDistSqr < fBestSqr)
+                const SeamMeshPose& rSrc = arSrcTier[rE.iMesh];
+                float fDistSqr = (kP - rSrc.vPos[rE.uiVert]).SqrLength();
+                if (fDistSqr < fBestAnySqr)
                 {
-                    fBestSqr = fDistSqr;
-                    iBestMesh = rE.iMesh;
-                    uiBestVert = rE.uiVert;
+                    fBestAnySqr = fDistSqr;
+                    iBestAnyMesh = rE.iMesh;
+                    uiBestAnyVert = rE.uiVert;
+                }
+                if (rSrc.bHasBoundary && rSrc.vIsBoundary[rE.uiVert] && fDistSqr < fBestBndSqr)
+                {
+                    fBestBndSqr = fDistSqr;
+                    iBestBndMesh = rE.iMesh;
+                    uiBestBndVert = rE.uiVert;
                 }
             }
+            int iBestMesh = iBestBndMesh >= 0 ? iBestBndMesh : iBestAnyMesh;
+            UInt32 uiBestVert = iBestBndMesh >= 0 ? uiBestBndVert : uiBestAnyVert;
             if (iBestMesh < 0)
                 continue;
 
@@ -2946,8 +3188,12 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
                 continue;
 
             NiPoint3 kDstNorm;
-            if (SeamGetPosedNormal(rDst, u, kDstNorm) && kSrcNorm.Dot(kDstNorm) >= 0.9999f)
-                continue;
+            if (SeamGetPosedNormal(rDst, u, kDstNorm))
+            {
+                float fDot = kSrcNorm.Dot(kDstNorm);
+                if (fDot >= 0.9999f || fDot < 0.25f)
+                    continue;
+            }
 
             // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
             NiPoint3 kNewBind = pDstMat->Transpose() * kSrcNorm;
@@ -3269,8 +3515,13 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
         SeamMarkOverlapBoxes(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
 
     for (int t = 0; t < SEAM_TIER_COUNT; t++)
+    {
         for (size_t i = 0; i < aTiers[t].size(); i++)
+        {
             SeamBuildMeshLinear(aTiers[t][i]);
+            SeamBuildMeshBoundary(aTiers[t][i], kScratch);
+        }
+    }
 
     // Strictly descending one-way propagation on seam-vicinity vertices only:
     //   Head -> UpperBody -> Arms -> Hand (UpperBody -> Hand only when no Arms mesh exists)
