@@ -117,6 +117,10 @@
 			RelativePath="Repro.h"
 			>
 		</File>
+		<File
+			RelativePath="SeamWeld.h"
+			>
+		</File>
 		<Filter
 			Name="SDK\BSMemory"
 			>
@@ -2195,6 +2199,10 @@
 		</File>
 		<File
 			RelativePath="Repro.cpp"
+			>
+		</File>
+		<File
+			RelativePath="SeamWeld.cpp"
 			>
 		</File>
 		<Filter
