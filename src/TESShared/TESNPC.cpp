@@ -2364,19 +2364,34 @@ struct SeamMeshPose
     SeamMeshPose() : pGeom(0), pBindNorms(0), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO), bAnyDirty(false) {}
 };
 
-static const NiPoint3& SeamGetPosedNormal(SeamMeshPose& arPose, UInt32 uiVert)
+static inline bool SeamIsFinite(const NiPoint3& arV)
+{
+    return (arV.x - arV.x) == 0.0f && (arV.y - arV.y) == 0.0f && (arV.z - arV.z) == 0.0f;
+}
+
+static bool SeamGetPosedNormal(SeamMeshPose& arPose, UInt32 uiVert, NiPoint3& arOut)
 {
     if (!arPose.vHasNorm[uiVert])
     {
         NiMatrix3 kInv;
-        if (arPose.vBindLinear[uiVert].Inverse(kInv))
-            arPose.vNorm[uiVert] = kInv.Transpose() * arPose.pBindNorms[uiVert];
-        else
-            arPose.vNorm[uiVert] = arPose.vBindLinear[uiVert] * arPose.pBindNorms[uiVert];
-        arPose.vNorm[uiVert].Unitize();
+        if (!arPose.vBindLinear[uiVert].Inverse(kInv))
+        {
+            arPose.vHasNorm[uiVert] = 2;
+            return false;
+        }
+        NiPoint3 kN = kInv.Transpose() * arPose.pBindNorms[uiVert];
+        if (kN.Unitize() == 0.0f || !SeamIsFinite(kN))
+        {
+            arPose.vHasNorm[uiVert] = 2;
+            return false;
+        }
+        arPose.vNorm[uiVert] = kN;
         arPose.vHasNorm[uiVert] = 1;
     }
-    return arPose.vNorm[uiVert];
+    if (arPose.vHasNorm[uiVert] != 1)
+        return false;
+    arOut = arPose.vNorm[uiVert];
+    return true;
 }
 
 static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, bool abWritable, SeamMeshPose& arOut)
@@ -2439,7 +2454,7 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
                 float fW = pBVD[j].m_fWeight;
                 NiPoint3 kP = kScaledRot * pVerts[v] + kSkinToRoot.m_Translate;
                 arOut.vPos[v] += kP * fW;
-                arOut.vBindLinear[v] = arOut.vBindLinear[v] + kSkinToRoot.m_Rotate * fW;
+                arOut.vBindLinear[v] = arOut.vBindLinear[v] + kScaledRot * fW;
                 vWeightSum[v] += fW;
             }
         }
@@ -2450,21 +2465,21 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
             if (vWeightSum[v] <= 1e-6f)
             {
                 arOut.vPos[v] = kFallbackScaled * pVerts[v] + kFallback.m_Translate;
-                arOut.vBindLinear[v] = kFallback.m_Rotate;
+                arOut.vBindLinear[v] = kFallbackScaled;
             }
         }
     }
     else
     {
-        arOut.vHasNorm.assign(uiVerts, 1);
+        arOut.vHasNorm.resize(uiVerts);
         NiTransform kToRoot = SeamGetTransformToRoot(apGeom, apRoot);
         NiMatrix3 kScaledRot = kToRoot.m_Rotate * kToRoot.m_fScale;
         for (UInt32 v = 0; v < uiVerts; v++)
         {
             arOut.vPos[v] = kScaledRot * pVerts[v] + kToRoot.m_Translate;
-            arOut.vBindLinear[v] = kToRoot.m_Rotate;
+            arOut.vBindLinear[v] = kScaledRot;
             arOut.vNorm[v] = kToRoot.m_Rotate * pNorms[v];
-            arOut.vNorm[v].Unitize();
+            arOut.vHasNorm[v] = (arOut.vNorm[v].Unitize() > 0.0f && SeamIsFinite(arOut.vNorm[v])) ? 1 : 2;
         }
     }
 
@@ -2728,26 +2743,35 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             // Average only coincident parent vertices (parent UV splits); never pull from child back to parent.
             SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
             const NiPoint3& kRefPos = rBestSrc.vPos[uiBestVert];
-            NiPoint3 kSrcNorm = SeamGetPosedNormal(rBestSrc, uiBestVert);
+            NiPoint3 kSrcNorm;
+            if (!SeamGetPosedNormal(rBestSrc, uiBestVert, kSrcNorm))
+                continue;
             SeamGatherCellHits(vEntries, vHeads, uiMask, kRefPos, fInvCell, vHits);
             for (size_t h = 0; h < vHits.size(); h++)
             {
                 const SeamGridEntry& rE = vEntries[vHits[h]];
                 if (rE.iMesh != iBestMesh || rE.uiVert == uiBestVert)
                     continue;
-                if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr)
-                    kSrcNorm += SeamGetPosedNormal(rBestSrc, rE.uiVert);
+                NiPoint3 kTwinNorm;
+                if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr
+                    && SeamGetPosedNormal(rBestSrc, rE.uiVert, kTwinNorm))
+                    kSrcNorm += kTwinNorm;
             }
-            if (kSrcNorm.Unitize() == 0.0f)
+            if (kSrcNorm.Unitize() == 0.0f || !SeamIsFinite(kSrcNorm))
+                continue;
+
+            NiMatrix3 kDstInv;
+            if (!rDst.vBindLinear[u].Inverse(kDstInv))
                 continue;
 
             rDst.vWelded[u] = true;
-            if (kSrcNorm.Dot(SeamGetPosedNormal(rDst, u)) >= 0.9999f)
+            NiPoint3 kDstNorm;
+            if (SeamGetPosedNormal(rDst, u, kDstNorm) && kSrcNorm.Dot(kDstNorm) >= 0.9999f)
                 continue;
 
             // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
             NiPoint3 kNewBind = rDst.vBindLinear[u].Transpose() * kSrcNorm;
-            if (kNewBind.Unitize() == 0.0f)
+            if (kNewBind.Unitize() == 0.0f || !SeamIsFinite(kNewBind))
                 continue;
 
             rDst.vNorm[u] = kSrcNorm;
@@ -2962,14 +2986,34 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         NiPoint3 kOldNorm = pNorms[u];
         NiPoint3 kNewNorm = arPose.vPendingBindNorm[u];
         pNorms[u] = kNewNorm;
-        if (bUpdateTBN && pTan && kOldNorm.Unitize() > 0.0f)
+        if (bUpdateTBN && pTan)
         {
-            NiPoint3 kT = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pTangentExtraData[u]);
-            if (kT.Unitize() > 0.0f)
+            if (kOldNorm.Unitize() > 0.0f && SeamIsFinite(kOldNorm))
+            {
+                NiPoint3 kT = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pTangentExtraData[u]);
+                if (kT.Unitize() > 0.0f && SeamIsFinite(kT))
+                    pTan->pTangentExtraData[u] = kT;
+                NiPoint3 kB = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pBinormalExtraData[u]);
+                if (kB.Unitize() > 0.0f && SeamIsFinite(kB))
+                    pTan->pBinormalExtraData[u] = kB;
+            }
+            else
+            {
+                NiPoint3 kT = pTan->pTangentExtraData[u] - kNewNorm * kNewNorm.Dot(pTan->pTangentExtraData[u]);
+                if (kT.Unitize() == 0.0f || !SeamIsFinite(kT))
+                {
+                    kT = (fabsf(kNewNorm.x) < 0.9f ? NiPoint3::UNIT_X : NiPoint3::UNIT_Y).Cross(kNewNorm);
+                    kT.Unitize();
+                }
+                NiPoint3 kB = pTan->pBinormalExtraData[u] - kNewNorm * kNewNorm.Dot(pTan->pBinormalExtraData[u]);
+                if (kB.Unitize() == 0.0f || !SeamIsFinite(kB))
+                {
+                    kB = kNewNorm.Cross(kT);
+                    kB.Unitize();
+                }
                 pTan->pTangentExtraData[u] = kT;
-            NiPoint3 kB = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pBinormalExtraData[u]);
-            if (kB.Unitize() > 0.0f)
                 pTan->pBinormalExtraData[u] = kB;
+            }
         }
     }
 

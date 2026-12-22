@@ -6583,9 +6583,6 @@ void TESObjectREFR::InitAnimation()
             return;
         }
         ReplaceModel();
-#ifdef VIBLIVION
-        ((TESNPC*)pBase)->FixNPCNormals((Actor*)this);
-#endif
         BSSimpleList<const char*>* pfileList;
         char path[260];
         if (GetHealth() > 0.0f)
@@ -6632,6 +6629,10 @@ void TESObjectREFR::InitAnimation()
         }
         if (panim)
             panim->Update(this, 0.0f, -1.0f);
+#ifdef VIBLIVION
+        if (this != pPlayer || pbipedAnim != pPlayer->GetBiped(true))
+            ((TESNPC*)pBase)->FixNPCNormals((Actor*)this);
+#endif
         break;
     }
     default:
