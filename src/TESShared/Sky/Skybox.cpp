@@ -248,16 +248,12 @@ namespace
 
     TESForm* FindMarkerBaseInCell(TESObjectCELL* apCell)
     {
-        TESForm* pMarker = TESForm::GetFormByEditorID(kMarkerEditorID);
-        if (pMarker)
-            return pMarker;
-
         if (s_pCachedMarkerForm)
             return s_pCachedMarkerForm;
 
-        // Retail Oblivion drops EditorIDs for static (STAT) base forms at runtime,
-        // so GetFormByEditorID("SkyboxMarker") can return 0 even when the plugin is loaded.
-        // Fall back to reading unique non-Oblivion.esm base forms' EDID subrecords directly.
+        // Placeable base forms (STAT, ACTI, MISC, etc.) do not override GetFormEditorID(),
+        // so they are never inserted into TESForm::allFormsByEditorID at runtime.
+        // Read unique non-Oblivion.esm base forms' EDID subrecords directly from their plugins.
         BSSimpleList<TESObjectREFR*>* pRefList = apCell->GetRefList();
         if (!pRefList)
             return 0;
