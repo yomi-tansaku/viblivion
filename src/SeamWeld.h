@@ -9,7 +9,8 @@ class TESObjectREFR;
 namespace SeamWeld
 {
 void FixNPCNormals(TESObjectREFR* apRef);
-}
+void ClearCache();
+}  // namespace SeamWeld
 
 #endif
 #endif

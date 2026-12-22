@@ -2,6 +2,7 @@
 #include "BSHavok/bhkBlendController.h"
 #ifdef VIBLIVION
 #include "RenderThread.h"
+#include "SeamWeld.h"
 #endif
 #include "Oblivion/Misc/XGamerProfile.h"
 #include "Oblivion/Misc/XNotifyListener.h"
@@ -1328,6 +1329,7 @@ bool TESSaveLoadGame::LoadGame(BSFile* pFile, const char* apFileName, bool abLog
 {
 #ifdef VIBLIVION
     RenderThreadTouch(RT_TOUCH_GENERAL);   // the load closes menus and resets the scene the render thread draws
+    SeamWeld::ClearCache();
 #endif
 #ifdef VIBLIVION_OBSE
     OBSEHooks::LoadGameScope kObseLoad;  // reports the result to OBSE on every return

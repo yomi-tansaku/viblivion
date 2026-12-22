@@ -1956,4 +1956,23 @@ void SeamWeld::FixNPCNormals(TESObjectREFR* apRef)
     SeamFixTree((NiNode*)apRef->Get3D(), apRef, uiFormID);
 }
 
+void SeamWeld::ClearCache()
+{
+    memset(s_akWeldStamps, 0, sizeof(s_akWeldStamps));
+    for (int i = 0; i < kSeamCacheCap; i++)
+    {
+        SeamCacheEntry& rSlot = s_akWeldCache[i];
+        if (!rSlot.bUsed)
+            continue;
+        if (rSlot.pOutData)
+            rSlot.pOutData->DecRefCount();
+        if (rSlot.pOutPart)
+            rSlot.pOutPart->DecRefCount();
+        if (rSlot.pOutTan)
+            rSlot.pOutTan->DecRefCount();
+        memset(&rSlot, 0, sizeof(rSlot));
+    }
+    s_uiSeamCacheTick = 0;
+}
+
 #endif
