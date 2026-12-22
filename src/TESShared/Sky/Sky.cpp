@@ -1535,15 +1535,6 @@ void Sky::Update(float afSecondsPassed)
             spMoonsRoot->SetAppCulled(true);
         if (pStars && pStars->GetRoot())
             pStars->GetRoot()->SetAppCulled(true);
-
-        if (Main::spWorldRoot)
-        {
-            NiAVObject* pCam = Main::spWorldRoot->GetCamera()
-                ? static_cast<NiAVObject*>(Main::spWorldRoot->GetCamera())
-                : static_cast<NiAVObject*>(Main::spWorldRoot->GetCameraRoot());
-            if (pCam)
-                Skybox::UpdatePosition(pCam->GetWorldTranslate());
-        }
     }
     if (pPrecip)
         pPrecip->Update(afSecondsPassed);
