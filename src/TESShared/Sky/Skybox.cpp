@@ -127,13 +127,30 @@ namespace
         }
     };
 
+    const char kMarkerEditorID[] = "SkyboxMarker";
+
     TESObjectCELL* s_pLastCheckedCell = 0;
     TESObjectCELL* s_pActiveCell = 0;
+    TESForm* s_pCachedMarkerForm = 0;
     NiPointer<NiNode> s_spSkyboxNode = 0;
 
     char ToLowerASCII(char ac)
     {
         return (ac >= 'A' && ac <= 'Z') ? static_cast<char>(ac - 'A' + 'a') : ac;
+    }
+
+    bool EqualsCI(const char* apA, const char* apB)
+    {
+        if (!apA || !apB)
+            return false;
+        while (*apA && *apB)
+        {
+            if (ToLowerASCII(*apA) != ToLowerASCII(*apB))
+                return false;
+            ++apA;
+            ++apB;
+        }
+        return *apA == *apB;
     }
 
     bool HasPrefixCI(const char* apStr, const char* apPrefix, size_t auiPrefixLen)
@@ -182,36 +199,41 @@ namespace
         return true;
     }
 
-    bool ReadRefEditorID(TESObjectREFR* apRef, char* apOutEditorID, size_t auiOutSize)
+    bool ReadFormEditorID(TESForm* apForm, char* apOutEditorID, size_t auiOutSize, bool abLogMissingEDID)
     {
-        if (!apRef || !apOutEditorID || auiOutSize == 0)
+        if (!apForm || !apOutEditorID || auiOutSize == 0)
             return false;
 
         apOutEditorID[0] = '\0';
 
-        TESFile* pOwningFile = apRef->GetFile(-1);
+        TESFile* pOwningFile = apForm->GetFile(-1);
         if (!pOwningFile)
         {
-            fprintf(stderr, "[Skybox] Ref 0x%08X has no owning plugin file\n",
-                static_cast<unsigned int>(apRef->GetFormID()));
+            if (abLogMissingEDID)
+            {
+                fprintf(stderr, "[Skybox] Form 0x%08X has no owning plugin file\n",
+                    static_cast<unsigned int>(apForm->GetFormID()));
+            }
             return false;
         }
 
         TESFile* pFile = pOwningFile->GetThreadSafeFile();
         if (!pFile)
         {
-            fprintf(stderr, "[Skybox] GetThreadSafeFile failed for '%s'\n", pOwningFile->GetFilename());
+            if (abLogMissingEDID)
+                fprintf(stderr, "[Skybox] GetThreadSafeFile failed for '%s'\n", pOwningFile->GetFilename());
             return false;
         }
 
         if (!pFile->OpenTES(NiFile::READ_ONLY, false))
         {
-            fprintf(stderr, "[Skybox] OpenTES failed for '%s'\n", pOwningFile->GetFilename());
+            if (abLogMissingEDID)
+                fprintf(stderr, "[Skybox] OpenTES failed for '%s'\n", pOwningFile->GetFilename());
             return false;
         }
 
         bool bFound = false;
-        if (pFile->FindForm(apRef))
+        if (pFile->FindForm(apForm))
         {
             for (UInt32 uiChunk = static_cast<UInt32>(pFile->GetTESChunk());
                  uiChunk != 0;
@@ -232,20 +254,95 @@ namespace
                     break;
                 }
             }
-            if (!bFound)
+            if (!bFound && abLogMissingEDID)
             {
-                fprintf(stderr, "[Skybox] EDID subrecord not found in '%s' for ref 0x%08X\n",
-                    pOwningFile->GetFilename(), static_cast<unsigned int>(apRef->GetFormID()));
+                fprintf(stderr, "[Skybox] EDID subrecord not found in '%s' for form 0x%08X\n",
+                    pOwningFile->GetFilename(), static_cast<unsigned int>(apForm->GetFormID()));
             }
         }
-        else
+        else if (abLogMissingEDID)
         {
-            fprintf(stderr, "[Skybox] FindForm failed in '%s' for ref 0x%08X\n",
-                pOwningFile->GetFilename(), static_cast<unsigned int>(apRef->GetFormID()));
+            fprintf(stderr, "[Skybox] FindForm failed in '%s' for form 0x%08X\n",
+                pOwningFile->GetFilename(), static_cast<unsigned int>(apForm->GetFormID()));
         }
 
         pFile->CloseTES();
         return bFound;
+    }
+
+    TESForm* FindMarkerBaseInCell(TESObjectCELL* apCell)
+    {
+        TESForm* pMarker = TESForm::GetFormByEditorID(kMarkerEditorID);
+        if (pMarker)
+            return pMarker;
+
+        if (s_pCachedMarkerForm)
+            return s_pCachedMarkerForm;
+
+        // Retail Oblivion drops EditorIDs for static (STAT) base forms at runtime,
+        // so GetFormByEditorID("SkyboxMarker") can return 0 even when the plugin is loaded.
+        // Fall back to reading unique non-Oblivion.esm base forms' EDID subrecords directly.
+        static bool s_bLoggedFallback = false;
+        if (!s_bLoggedFallback)
+        {
+            fprintf(stderr,
+                "[Skybox] GetFormByEditorID('%s') returned 0; falling back to plugin EDID lookup\n",
+                kMarkerEditorID);
+            s_bLoggedFallback = true;
+        }
+
+        BSSimpleList<TESObjectREFR*>* pRefList = apCell->GetRefList();
+        if (!pRefList)
+            return 0;
+
+        const size_t kMaxSeenBases = 512;
+        TESForm* apSeenBases[kMaxSeenBases];
+        size_t uiSeenCount = 0;
+        char acEditorID[kPathBufSize];
+
+        for (BSSimpleList<TESObjectREFR*>* pNode = pRefList; pNode; pNode = pNode->m_pkNext)
+        {
+            TESObjectREFR* pRef = pNode->m_item;
+            if (!pRef)
+                continue;
+            if ((pRef->GetFormFlags() & kFormFlagDeleted) != 0)
+                continue;
+
+            TESForm* pBase = pRef->GetObjectReference();
+            if (!pBase)
+                continue;
+
+            bool bAlreadySeen = false;
+            for (size_t i = 0; i < uiSeenCount; ++i)
+            {
+                if (apSeenBases[i] == pBase)
+                {
+                    bAlreadySeen = true;
+                    break;
+                }
+            }
+            if (bAlreadySeen)
+                continue;
+            if (uiSeenCount < kMaxSeenBases)
+                apSeenBases[uiSeenCount++] = pBase;
+
+            TESFile* pBaseFile = pBase->GetFile(-1);
+            if (!pBaseFile || !pBaseFile->GetFilename() || EqualsCI(pBaseFile->GetFilename(), "Oblivion.esm"))
+                continue;
+
+            if (ReadFormEditorID(pBase, acEditorID, sizeof(acEditorID), false) &&
+                EqualsCI(acEditorID, kMarkerEditorID))
+            {
+                fprintf(stderr, "[Skybox] Found base form '%s' (0x%08X) in '%s' via EDID fallback\n",
+                    kMarkerEditorID,
+                    static_cast<unsigned int>(pBase->GetFormID()),
+                    pBaseFile->GetFilename());
+                s_pCachedMarkerForm = pBase;
+                return pBase;
+            }
+        }
+
+        return 0;
     }
 
     NiPointer<NiSourceTexture> LoadFaceTexture(const char* apName, const char* apFace)
@@ -448,17 +545,9 @@ namespace Skybox
 
         s_pLastCheckedCell = apInteriorCell;
 
-        TESForm* pMarkerForm = TESForm::GetFormByEditorID("SkyboxMarker");
+        TESForm* pMarkerForm = FindMarkerBaseInCell(apInteriorCell);
         if (!pMarkerForm)
-        {
-            static bool s_bLoggedMissingBase = false;
-            if (!s_bLoggedMissingBase)
-            {
-                fprintf(stderr, "[Skybox] Base form 'SkyboxMarker' not found (is your plugin active?)\n");
-                s_bLoggedMissingBase = true;
-            }
             return;
-        }
 
         BSSimpleList<TESObjectREFR*>* pRefList = apInteriorCell->GetRefList();
         if (!pRefList)
@@ -477,7 +566,7 @@ namespace Skybox
             if (pRef->GetObjectReference() != pMarkerForm)
                 continue;
 
-            if (ReadRefEditorID(pRef, acEditorID, sizeof(acEditorID)))
+            if (ReadFormEditorID(pRef, acEditorID, sizeof(acEditorID), true))
             {
                 fprintf(stderr, "[Skybox] Found SkyboxMarker ref 0x%08X -> EDID='%s'\n",
                     static_cast<unsigned int>(pRef->GetFormID()), acEditorID);
