@@ -6647,7 +6647,7 @@ void TESObjectREFR::InitAnimation()
         if (panim)
             panim->Update(this, 0.0f, -1.0f);
 #ifdef VIBLIVION
-        if (s_pSeamLoad3DRef != this && (this != pPlayer || pbipedAnim != pPlayer->GetBiped(true)))
+        if (s_pSeamLoad3DRef != this)
             ((TESNPC*)pBase)->FixNPCNormals((Actor*)this);
 #endif
         break;

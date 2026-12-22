@@ -3457,17 +3457,8 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
     pData->AddKeepFlags(NiGeometryData::KEEP_ALL);
     pData->MarkAsChanged(NiGeometryData::NORMAL_MASK);
 }
-}
-#endif
-
-// Name & args src: OR PDB.
-// FUNCTION PC1.2.1 0x00528550 XB1.2.1 0x822754C0 PC1.2 0x00528280 PC1.1 0x0051C780 PC1.0 0x0051CBA0 XB1.0 ?.
-void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
+static void SeamFixTree(NiNode* p3D)
 {
-    if (!apRef || !BSFaceGenManager::GetFixNormals())
-        return;
-#ifdef VIBLIVION
-    NiNode* p3D = (NiNode*)(apRef == pPlayer ? pPlayer->Get3D(false) : apRef->Get3D());
     if (!p3D)
         return;
     std::vector<NiTriBasedGeom*> aRawGeoms[SEAM_TIER_COUNT];
@@ -3549,6 +3540,28 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
         for (size_t i = 0; i < aTiers[t].size(); i++)
             SeamCommitMeshPose(aTiers[t][i]);
     }
+}
+}
+#endif
+
+// Name & args src: OR PDB.
+// FUNCTION PC1.2.1 0x00528550 XB1.2.1 0x822754C0 PC1.2 0x00528280 PC1.1 0x0051C780 PC1.0 0x0051CBA0 XB1.0 ?.
+void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
+{
+    if (!apRef || !BSFaceGenManager::GetFixNormals())
+        return;
+#ifdef VIBLIVION
+    if (apRef == pPlayer)
+    {
+        NiNode* p3D = (NiNode*)pPlayer->Get3D(false);
+        SeamFixTree(p3D);
+        // First-person uses a separate scene graph and skeleton (sp1stPerson3D); weld it independently.
+        NiNode* p1st = (NiNode*)pPlayer->Get3D(true);
+        if (p1st && p1st != p3D)
+            SeamFixTree(p1st);
+        return;
+    }
+    SeamFixTree((NiNode*)apRef->Get3D());
 #else
     NiNode* p3D = (NiNode*)apRef->Get3D();
     BSFaceGenNiNode* phead = (BSFaceGenNiNode*)(spHeadSkinned = (BSFaceGenNiNode*)apRef->GetFaceNode(0));
