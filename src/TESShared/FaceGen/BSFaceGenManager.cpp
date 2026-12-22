@@ -1506,8 +1506,10 @@ bool BSFaceGenManager::CreateFaceGenHead(BSFaceGenNiNode*& apOutNodeBiped, BSFac
         sptexBase = 0;
         spshape = 0;
     }
+#ifndef VIBLIVION
     if (BSFaceGenManager::bFixNormals.uValue.b && pshapeHead && pshapeEars)
         FixNormals(pshapeHead, pshapeEars, 0.1f, 0, false);
+#endif
     if (arNpcData.pHair)
         BSFaceGenManager::AttachHairToHead(apOutNodeBiped, apOutNodeSkinned, arNpcData, abForceNoSkinning);
     if (arNpcData.pLeftEye && arNpcData.pRightEye)

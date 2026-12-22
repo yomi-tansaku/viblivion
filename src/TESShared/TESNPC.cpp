@@ -2283,7 +2283,6 @@ namespace
 enum SeamTier
 {
     SEAM_HEAD = 0,
-    SEAM_EARS,
     SEAM_UPPER_BODY,
     SEAM_ARMS,
     SEAM_HAND,
@@ -2397,8 +2396,10 @@ static NiTransform SeamGetTransformToRoot(const NiAVObject* apObj, const NiAVObj
 struct SeamMeshPose
 {
     NiTriBasedGeom* pGeom;
+    const NiPoint3* pBindNorms;
     std::vector<NiPoint3> vPos;
     std::vector<NiPoint3> vNorm;
+    std::vector<UInt8> vHasNorm;
     std::vector<SeamMat3> vBindLinear;
     std::vector<bool> vWelded;
     std::vector<NiPoint3> vPendingBindNorm;
@@ -2407,10 +2408,25 @@ struct SeamMeshPose
     NiPoint3 kMax;
     bool bAnyDirty;
 
-    SeamMeshPose() : pGeom(0), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO), bAnyDirty(false) {}
+    SeamMeshPose() : pGeom(0), pBindNorms(0), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO), bAnyDirty(false) {}
 };
 
-static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, SeamMeshPose& arOut)
+static const NiPoint3& SeamGetPosedNormal(SeamMeshPose& arPose, UInt32 uiVert)
+{
+    if (!arPose.vHasNorm[uiVert])
+    {
+        SeamMat3 kInvT;
+        if (SeamMat3InverseTranspose(arPose.vBindLinear[uiVert], kInvT))
+            arPose.vNorm[uiVert] = SeamMat3MulVec(kInvT, arPose.pBindNorms[uiVert]);
+        else
+            arPose.vNorm[uiVert] = SeamMat3MulVec(arPose.vBindLinear[uiVert], arPose.pBindNorms[uiVert]);
+        arPose.vNorm[uiVert].Unitize();
+        arPose.vHasNorm[uiVert] = 1;
+    }
+    return arPose.vNorm[uiVert];
+}
+
+static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, bool abWritable, SeamMeshPose& arOut)
 {
     NiGeometryData* pData = apGeom ? apGeom->GetModelData() : 0;
     if (!pData)
@@ -2422,12 +2438,22 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
         return false;
 
     arOut.pGeom = apGeom;
+    arOut.pBindNorms = pNorms;
     arOut.vPos.resize(uiVerts);
     arOut.vNorm.resize(uiVerts);
     arOut.vBindLinear.resize(uiVerts);
-    arOut.vWelded.assign(uiVerts, false);
-    arOut.vPendingBindNorm.assign(uiVerts, NiPoint3::ZERO);
-    arOut.vDirty.assign(uiVerts, false);
+    if (abWritable)
+    {
+        arOut.vWelded.assign(uiVerts, false);
+        arOut.vPendingBindNorm.assign(uiVerts, NiPoint3::ZERO);
+        arOut.vDirty.assign(uiVerts, false);
+    }
+    else
+    {
+        arOut.vWelded.clear();
+        arOut.vPendingBindNorm.clear();
+        arOut.vDirty.clear();
+    }
     arOut.bAnyDirty = false;
 
     NiSkinInstance* pSkin = apGeom->GetSkinInstance();
@@ -2436,6 +2462,7 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
 
     if (pSkinData && ppBones && pSkinData->GetBoneCount() && pSkinData->GetBoneData())
     {
+        arOut.vHasNorm.assign(uiVerts, 0);
         std::vector<float> vWeightSum(uiVerts, 0.0f);
         for (UInt32 v = 0; v < uiVerts; v++)
         {
@@ -2472,16 +2499,11 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
                 arOut.vPos[v] = kFallbackScaled * pVerts[v] + kFallback.m_Translate;
                 arOut.vBindLinear[v] = SeamMat3FromNi(kFallback.m_Rotate, 1.0f);
             }
-            SeamMat3 kInvT;
-            if (SeamMat3InverseTranspose(arOut.vBindLinear[v], kInvT))
-                arOut.vNorm[v] = SeamMat3MulVec(kInvT, pNorms[v]);
-            else
-                arOut.vNorm[v] = SeamMat3MulVec(arOut.vBindLinear[v], pNorms[v]);
-            arOut.vNorm[v].Unitize();
         }
     }
     else
     {
+        arOut.vHasNorm.assign(uiVerts, 1);
         NiTransform kToRoot = SeamGetTransformToRoot(apGeom, apRoot);
         NiMatrix3 kScaledRot = kToRoot.m_Rotate * kToRoot.m_fScale;
         SeamMat3 kLin = SeamMat3FromNi(kToRoot.m_Rotate, 1.0f);
@@ -2517,8 +2539,6 @@ static int SeamTierFromName(const char* apcName, bool abAllowHeadParts)
     {
         if (!_strnicmp(apcName, "FaceGenFace", 11))
             return SEAM_HEAD;
-        if (!_strnicmp(apcName, "FaceGenEars", 11))
-            return SEAM_EARS;
         if (!_strnicmp(apcName, "UpperBody", 9))
             return SEAM_UPPER_BODY;
         if (!_strnicmp(apcName, "Arms", 4))
@@ -2578,7 +2598,7 @@ static int SeamClassifyGeom(NiTriBasedGeom* apGeom, const NiAVObject* apRoot)
     return -1;
 }
 
-static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT], int iDepth)
+static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<NiTriBasedGeom*> aGeoms[SEAM_TIER_COUNT], int iDepth)
 {
     if (!apObj || iDepth > 64)
         return;
@@ -2587,11 +2607,7 @@ static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<
     {
         int iTier = SeamClassifyGeom(pGeom, apRoot);
         if (iTier >= 0 && iTier < SEAM_TIER_COUNT)
-        {
-            SeamMeshPose kPose;
-            if (SeamBuildMeshPose(pGeom, apRoot, kPose))
-                aTiers[iTier].push_back(kPose);
-        }
+            aGeoms[iTier].push_back(pGeom);
         return;
     }
     NiNode* pNode = apObj->IsNode();
@@ -2599,7 +2615,7 @@ static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<
         return;
     UInt32 uiCount = pNode->GetArrayCount();
     for (UInt32 i = 0; i < uiCount; i++)
-        SeamCollectGeoms(pNode->GetAt(i), apRoot, aTiers, iDepth + 1);
+        SeamCollectGeoms(pNode->GetAt(i), apRoot, aGeoms, iDepth + 1);
 }
 
 static bool SeamBoxesOverlap(const SeamMeshPose& arA, const SeamMeshPose& arB, float afTol)
@@ -2633,58 +2649,77 @@ static inline UInt32 SeamHashCell(int ix, int iy, int iz)
     return ((UInt32)ix * 73856093u) ^ ((UInt32)iy * 19349663u) ^ ((UInt32)iz * 83492791u);
 }
 
-static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
+static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
 {
     if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
         return;
     const float fTolSqr = afTol * afTol;
     const float fCoincSqr = 1e-8f;
-    // Extra margin so coincident UV-split twins just outside afTol of rDst's AABB are still indexed.
+    // Extra margin so coincident UV-split twins within 1e-4 of a matched source vertex are still indexed.
     const float fInsertMargin = afTol + 1e-3f;
     const float fInvCell = 1.0f / afTol;
 
-    std::vector<int> vOverlapSrc;
     std::vector<SeamGridEntry> vEntries;
     std::vector<int> vHeads;
 
     for (size_t d = 0; d < arDstTier.size(); d++)
     {
         SeamMeshPose& rDst = arDstTier[d];
-        vOverlapSrc.clear();
-        for (size_t s = 0; s < arSrcTier.size(); s++)
-        {
-            if (SeamBoxesOverlap(arSrcTier[s], rDst, fInsertMargin))
-                vOverlapSrc.push_back((int)s);
-        }
-        if (vOverlapSrc.empty())
-            continue;
-
-        const NiPoint3 kBoxMin(rDst.kMin.x - fInsertMargin, rDst.kMin.y - fInsertMargin, rDst.kMin.z - fInsertMargin);
-        const NiPoint3 kBoxMax(rDst.kMax.x + fInsertMargin, rDst.kMax.y + fInsertMargin, rDst.kMax.z + fInsertMargin);
+        bool bHasQueryBox = false;
+        NiPoint3 kQueryMin = NiPoint3::ZERO;
+        NiPoint3 kQueryMax = NiPoint3::ZERO;
 
         vEntries.clear();
-        for (size_t idx = 0; idx < vOverlapSrc.size(); idx++)
+        for (size_t s = 0; s < arSrcTier.size(); s++)
         {
-            int iSrcMesh = vOverlapSrc[idx];
-            const SeamMeshPose& rSrc = arSrcTier[iSrcMesh];
+            const SeamMeshPose& rSrc = arSrcTier[s];
+            if (!SeamBoxesOverlap(rSrc, rDst, afTol))
+                continue;
+
+            const NiPoint3 kDstBoxMin(
+                rDst.kMin.x > rSrc.kMin.x - afTol ? rDst.kMin.x : rSrc.kMin.x - afTol,
+                rDst.kMin.y > rSrc.kMin.y - afTol ? rDst.kMin.y : rSrc.kMin.y - afTol,
+                rDst.kMin.z > rSrc.kMin.z - afTol ? rDst.kMin.z : rSrc.kMin.z - afTol);
+            const NiPoint3 kDstBoxMax(
+                rDst.kMax.x < rSrc.kMax.x + afTol ? rDst.kMax.x : rSrc.kMax.x + afTol,
+                rDst.kMax.y < rSrc.kMax.y + afTol ? rDst.kMax.y : rSrc.kMax.y + afTol,
+                rDst.kMax.z < rSrc.kMax.z + afTol ? rDst.kMax.z : rSrc.kMax.z + afTol);
+            if (!bHasQueryBox)
+            {
+                kQueryMin = kDstBoxMin;
+                kQueryMax = kDstBoxMax;
+                bHasQueryBox = true;
+            }
+            else
+            {
+                if (kDstBoxMin.x < kQueryMin.x) kQueryMin.x = kDstBoxMin.x;
+                if (kDstBoxMin.y < kQueryMin.y) kQueryMin.y = kDstBoxMin.y;
+                if (kDstBoxMin.z < kQueryMin.z) kQueryMin.z = kDstBoxMin.z;
+                if (kDstBoxMax.x > kQueryMax.x) kQueryMax.x = kDstBoxMax.x;
+                if (kDstBoxMax.y > kQueryMax.y) kQueryMax.y = kDstBoxMax.y;
+                if (kDstBoxMax.z > kQueryMax.z) kQueryMax.z = kDstBoxMax.z;
+            }
+
+            const NiPoint3 kSrcBoxMin(kDstBoxMin.x - fInsertMargin, kDstBoxMin.y - fInsertMargin, kDstBoxMin.z - fInsertMargin);
+            const NiPoint3 kSrcBoxMax(kDstBoxMax.x + fInsertMargin, kDstBoxMax.y + fInsertMargin, kDstBoxMax.z + fInsertMargin);
             const UInt32 uiSrcVerts = (UInt32)rSrc.vPos.size();
             for (UInt32 v = 0; v < uiSrcVerts; v++)
             {
                 const NiPoint3& kSP = rSrc.vPos[v];
-                if (kSP.x < kBoxMin.x || kSP.x > kBoxMax.x
-                    || kSP.y < kBoxMin.y || kSP.y > kBoxMax.y
-                    || kSP.z < kBoxMin.z || kSP.z > kBoxMax.z)
+                if (kSP.x < kSrcBoxMin.x || kSP.x > kSrcBoxMax.x
+                    || kSP.y < kSrcBoxMin.y || kSP.y > kSrcBoxMax.y
+                    || kSP.z < kSrcBoxMin.z || kSP.z > kSrcBoxMax.z)
                     continue;
                 int ix, iy, iz;
                 if (!SeamGridCoord(kSP.x, fInvCell, ix)
                     || !SeamGridCoord(kSP.y, fInvCell, iy)
                     || !SeamGridCoord(kSP.z, fInvCell, iz))
                     continue;
-                SeamGridEntry kEntry = { ix, iy, iz, iSrcMesh, v, -1 };
+                SeamGridEntry kEntry = { ix, iy, iz, (int)s, v, -1 };
                 vEntries.push_back(kEntry);
             }
         }
-        if (vEntries.empty())
+        if (!bHasQueryBox || vEntries.empty())
             continue;
 
         size_t uiBuckets = 64;
@@ -2706,6 +2741,10 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
             if (rDst.vWelded[u])
                 continue;
             const NiPoint3& kP = rDst.vPos[u];
+            if (kP.x < kQueryMin.x || kP.x > kQueryMax.x
+                || kP.y < kQueryMin.y || kP.y > kQueryMax.y
+                || kP.z < kQueryMin.z || kP.z > kQueryMax.z)
+                continue;
             int cx, cy, cz;
             if (!SeamGridCoord(kP.x, fInvCell, cx)
                 || !SeamGridCoord(kP.y, fInvCell, cy)
@@ -2746,9 +2785,9 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
                 continue;
 
             // Average only coincident parent vertices (parent UV splits); never pull from child back to parent.
-            const SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
+            SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
             const NiPoint3& kRefPos = rBestSrc.vPos[uiBestVert];
-            NiPoint3 kSrcNorm = rBestSrc.vNorm[uiBestVert];
+            NiPoint3 kSrcNorm = SeamGetPosedNormal(rBestSrc, uiBestVert);
             int rx, ry, rz;
             if (SeamGridCoord(kRefPos.x, fInvCell, rx)
                 && SeamGridCoord(kRefPos.y, fInvCell, ry)
@@ -2770,7 +2809,7 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
                                     || rE.ix != nx || rE.iy != ny || rE.iz != nz)
                                     continue;
                                 if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr)
-                                    kSrcNorm += rBestSrc.vNorm[rE.uiVert];
+                                    kSrcNorm += SeamGetPosedNormal(rBestSrc, rE.uiVert);
                             }
                         }
                     }
@@ -2780,7 +2819,7 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
                 continue;
 
             rDst.vWelded[u] = true;
-            if (kSrcNorm.Dot(rDst.vNorm[u]) >= 0.9999f)
+            if (kSrcNorm.Dot(SeamGetPosedNormal(rDst, u)) >= 0.9999f)
                 continue;
 
             // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
@@ -2789,6 +2828,7 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
                 continue;
 
             rDst.vNorm[u] = kSrcNorm;
+            rDst.vHasNorm[u] = 1;
             rDst.vPendingBindNorm[u] = kNewBind;
             rDst.vDirty[u] = true;
             rDst.bAnyDirty = true;
@@ -3038,24 +3078,73 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
     NiNode* p3D = (NiNode*)(apRef == pPlayer ? pPlayer->Get3D(false) : apRef->Get3D());
     if (!p3D)
         return;
+    std::vector<NiTriBasedGeom*> aRawGeoms[SEAM_TIER_COUNT];
+    SeamCollectGeoms(p3D, p3D, aRawGeoms, 0);
+
+    const bool bPairHeadUpper = !aRawGeoms[SEAM_HEAD].empty() && !aRawGeoms[SEAM_UPPER_BODY].empty();
+    const bool bPairUpperArms = !aRawGeoms[SEAM_UPPER_BODY].empty() && !aRawGeoms[SEAM_ARMS].empty();
+    const bool bPairArmsHand = !aRawGeoms[SEAM_ARMS].empty() && !aRawGeoms[SEAM_HAND].empty();
+    const bool bPairUpperHand = aRawGeoms[SEAM_ARMS].empty()
+        && !aRawGeoms[SEAM_UPPER_BODY].empty() && !aRawGeoms[SEAM_HAND].empty();
+    const bool bPairLowerFoot = !aRawGeoms[SEAM_LOWER_BODY].empty() && !aRawGeoms[SEAM_FOOT].empty();
+
+    if (!bPairHeadUpper && !bPairUpperArms && !bPairArmsHand && !bPairUpperHand && !bPairLowerFoot)
+        return;
+
+    const bool bNeedTier[SEAM_TIER_COUNT] = {
+        bPairHeadUpper,
+        bPairHeadUpper || bPairUpperArms || bPairUpperHand,
+        bPairUpperArms || bPairArmsHand,
+        bPairArmsHand || bPairUpperHand,
+        bPairLowerFoot,
+        bPairLowerFoot
+    };
+    const bool bWriteTier[SEAM_TIER_COUNT] = {
+        false,
+        bPairHeadUpper,
+        bPairUpperArms,
+        bPairArmsHand || bPairUpperHand,
+        false,
+        bPairLowerFoot
+    };
+
     std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
-    SeamCollectGeoms(p3D, p3D, aTiers, 0);
+    for (int t = 0; t < SEAM_TIER_COUNT; t++)
+    {
+        if (!bNeedTier[t])
+            continue;
+        for (size_t i = 0; i < aRawGeoms[t].size(); i++)
+        {
+            SeamMeshPose kPose;
+            if (SeamBuildMeshPose(aRawGeoms[t][i], p3D, bWriteTier[t], kPose))
+                aTiers[t].push_back(kPose);
+        }
+    }
 
-    // Strictly descending one-way propagation:
-    //   Head -> Ears
-    //   Head -> UpperBody -> Arms -> Hand (UpperBody fallback for Hand if no separate Arms mesh)
-    //   UpperBody -> LowerBody -> Foot
-    SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_EARS], 0.15f);
-    SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
-    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
-    SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
-    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
-    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_LOWER_BODY], 0.5f);
-    SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
+    // Strictly descending one-way propagation on seam-vicinity vertices only:
+    //   Head -> UpperBody -> Arms -> Hand (UpperBody -> Hand only when no Arms mesh exists)
+    //   LowerBody -> Foot
+    // Head, Ears, and LowerBody are never modified.
+    if (bPairHeadUpper)
+        SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
+    if (bPairUpperArms)
+        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
+    if (bPairArmsHand)
+        SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
+    else if (bPairUpperHand)
+        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
+    if (bPairLowerFoot)
+        SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
 
-    for (int t = SEAM_EARS; t < SEAM_TIER_COUNT; t++)
+    static const int aiWriteTiers[] = { SEAM_UPPER_BODY, SEAM_ARMS, SEAM_HAND, SEAM_FOOT };
+    for (size_t w = 0; w < sizeof(aiWriteTiers) / sizeof(aiWriteTiers[0]); w++)
+    {
+        int t = aiWriteTiers[w];
+        if (!bWriteTier[t])
+            continue;
         for (size_t i = 0; i < aTiers[t].size(); i++)
             SeamCommitMeshPose(aTiers[t][i]);
+    }
 #else
     NiNode* p3D = (NiNode*)apRef->Get3D();
     BSFaceGenNiNode* phead = (BSFaceGenNiNode*)(spHeadSkinned = (BSFaceGenNiNode*)apRef->GetFaceNode(0));
