@@ -1388,8 +1388,12 @@ bool TESRace::GetBodyTexture(NiPointer<NiTexture>& aspOutBaseTexture, NiPointer<
                     return false;
                 apNPC->GetFaceCoord(kCoords);
                 UInt32 uiArg = 0;
+#ifndef VIBLIVION
+                // Retail limits body/upper-body EGT morphs to 5/10 while RaceSexMenu is open, leaving them
+                // mismatched against the 30-morph head and cached in spTexturePalette after the menu closes.
                 if (Interface::GetMenuModeType() == Interface::eRaceSexMenu)
                     uiArg = aePart != 2 ? 5 : 10;
+#endif
                 pHead->ApplyCoordinateTexturingToMesh((FaceGenData*)&kCoords, aspOutModTexture, uiArg);
                 if (!aspOutModTexture)
                     return false;
