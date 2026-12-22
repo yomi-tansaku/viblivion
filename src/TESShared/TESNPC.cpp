@@ -2291,68 +2291,21 @@ enum SeamTier
     SEAM_TIER_COUNT
 };
 
-struct SeamMat3
+static inline NiPoint3 SeamMinPt(const NiPoint3& arA, const NiPoint3& arB)
 {
-    float e[3][3];
-};
-
-static void SeamMat3Zero(SeamMat3& arM)
-{
-    memset(arM.e, 0, sizeof(arM.e));
+    return NiPoint3(arA.x < arB.x ? arA.x : arB.x, arA.y < arB.y ? arA.y : arB.y, arA.z < arB.z ? arA.z : arB.z);
 }
 
-static SeamMat3 SeamMat3FromNi(const NiMatrix3& arSrc, float afScale)
+static inline NiPoint3 SeamMaxPt(const NiPoint3& arA, const NiPoint3& arB)
 {
-    SeamMat3 kOut;
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 3; c++)
-            kOut.e[r][c] = arSrc.GetEntry(r, c) * afScale;
-    return kOut;
+    return NiPoint3(arA.x > arB.x ? arA.x : arB.x, arA.y > arB.y ? arA.y : arB.y, arA.z > arB.z ? arA.z : arB.z);
 }
 
-static void SeamMat3AddScaled(SeamMat3& arAcc, const NiMatrix3& arSrc, float afWeight)
+static inline bool SeamPointInBox(const NiPoint3& arP, const NiPoint3& arMin, const NiPoint3& arMax)
 {
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 3; c++)
-            arAcc.e[r][c] += arSrc.GetEntry(r, c) * afWeight;
-}
-
-static NiPoint3 SeamMat3MulVec(const SeamMat3& arM, const NiPoint3& arV)
-{
-    return NiPoint3(
-        arM.e[0][0] * arV.x + arM.e[0][1] * arV.y + arM.e[0][2] * arV.z,
-        arM.e[1][0] * arV.x + arM.e[1][1] * arV.y + arM.e[1][2] * arV.z,
-        arM.e[2][0] * arV.x + arM.e[2][1] * arV.y + arM.e[2][2] * arV.z);
-}
-
-static NiPoint3 SeamMat3MulVecTranspose(const SeamMat3& arM, const NiPoint3& arV)
-{
-    return NiPoint3(
-        arM.e[0][0] * arV.x + arM.e[1][0] * arV.y + arM.e[2][0] * arV.z,
-        arM.e[0][1] * arV.x + arM.e[1][1] * arV.y + arM.e[2][1] * arV.z,
-        arM.e[0][2] * arV.x + arM.e[1][2] * arV.y + arM.e[2][2] * arV.z);
-}
-
-static bool SeamMat3InverseTranspose(const SeamMat3& arM, SeamMat3& arOut)
-{
-    const float (*m)[3] = arM.e;
-    float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    float c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
-    float c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
-    float det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
-    if (fabsf(det) < 1e-12f)
-        return false;
-    float invDet = 1.0f / det;
-    arOut.e[0][0] = c00 * invDet;
-    arOut.e[0][1] = c01 * invDet;
-    arOut.e[0][2] = c02 * invDet;
-    arOut.e[1][0] = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) * invDet;
-    arOut.e[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * invDet;
-    arOut.e[1][2] = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) * invDet;
-    arOut.e[2][0] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * invDet;
-    arOut.e[2][1] = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) * invDet;
-    arOut.e[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * invDet;
-    return true;
+    return arP.x >= arMin.x && arP.x <= arMax.x
+        && arP.y >= arMin.y && arP.y <= arMax.y
+        && arP.z >= arMin.z && arP.z <= arMax.z;
 }
 
 static NiPoint3 SeamRotateMinimalArc(const NiPoint3& arFrom, const NiPoint3& arTo, const NiPoint3& arVec)
@@ -2400,7 +2353,7 @@ struct SeamMeshPose
     std::vector<NiPoint3> vPos;
     std::vector<NiPoint3> vNorm;
     std::vector<UInt8> vHasNorm;
-    std::vector<SeamMat3> vBindLinear;
+    std::vector<NiMatrix3> vBindLinear;
     std::vector<bool> vWelded;
     std::vector<NiPoint3> vPendingBindNorm;
     std::vector<bool> vDirty;
@@ -2415,11 +2368,11 @@ static const NiPoint3& SeamGetPosedNormal(SeamMeshPose& arPose, UInt32 uiVert)
 {
     if (!arPose.vHasNorm[uiVert])
     {
-        SeamMat3 kInvT;
-        if (SeamMat3InverseTranspose(arPose.vBindLinear[uiVert], kInvT))
-            arPose.vNorm[uiVert] = SeamMat3MulVec(kInvT, arPose.pBindNorms[uiVert]);
+        NiMatrix3 kInv;
+        if (arPose.vBindLinear[uiVert].Inverse(kInv))
+            arPose.vNorm[uiVert] = kInv.Transpose() * arPose.pBindNorms[uiVert];
         else
-            arPose.vNorm[uiVert] = SeamMat3MulVec(arPose.vBindLinear[uiVert], arPose.pBindNorms[uiVert]);
+            arPose.vNorm[uiVert] = arPose.vBindLinear[uiVert] * arPose.pBindNorms[uiVert];
         arPose.vNorm[uiVert].Unitize();
         arPose.vHasNorm[uiVert] = 1;
     }
@@ -2467,7 +2420,7 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
         for (UInt32 v = 0; v < uiVerts; v++)
         {
             arOut.vPos[v] = NiPoint3::ZERO;
-            SeamMat3Zero(arOut.vBindLinear[v]);
+            arOut.vBindLinear[v] = NiMatrix3::ZERO;
         }
         const UInt32 uiBones = pSkinData->GetBoneCount();
         const NiSkinData::BoneData* pBoneData = pSkinData->GetBoneData();
@@ -2486,7 +2439,7 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
                 float fW = pBVD[j].m_fWeight;
                 NiPoint3 kP = kScaledRot * pVerts[v] + kSkinToRoot.m_Translate;
                 arOut.vPos[v] += kP * fW;
-                SeamMat3AddScaled(arOut.vBindLinear[v], kSkinToRoot.m_Rotate, fW);
+                arOut.vBindLinear[v] = arOut.vBindLinear[v] + kSkinToRoot.m_Rotate * fW;
                 vWeightSum[v] += fW;
             }
         }
@@ -2497,7 +2450,7 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
             if (vWeightSum[v] <= 1e-6f)
             {
                 arOut.vPos[v] = kFallbackScaled * pVerts[v] + kFallback.m_Translate;
-                arOut.vBindLinear[v] = SeamMat3FromNi(kFallback.m_Rotate, 1.0f);
+                arOut.vBindLinear[v] = kFallback.m_Rotate;
             }
         }
     }
@@ -2506,11 +2459,10 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
         arOut.vHasNorm.assign(uiVerts, 1);
         NiTransform kToRoot = SeamGetTransformToRoot(apGeom, apRoot);
         NiMatrix3 kScaledRot = kToRoot.m_Rotate * kToRoot.m_fScale;
-        SeamMat3 kLin = SeamMat3FromNi(kToRoot.m_Rotate, 1.0f);
         for (UInt32 v = 0; v < uiVerts; v++)
         {
             arOut.vPos[v] = kScaledRot * pVerts[v] + kToRoot.m_Translate;
-            arOut.vBindLinear[v] = kLin;
+            arOut.vBindLinear[v] = kToRoot.m_Rotate;
             arOut.vNorm[v] = kToRoot.m_Rotate * pNorms[v];
             arOut.vNorm[v].Unitize();
         }
@@ -2520,13 +2472,8 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
     arOut.kMax = arOut.vPos[0];
     for (UInt32 v = 1; v < uiVerts; v++)
     {
-        const NiPoint3& p = arOut.vPos[v];
-        if (p.x < arOut.kMin.x) arOut.kMin.x = p.x;
-        if (p.y < arOut.kMin.y) arOut.kMin.y = p.y;
-        if (p.z < arOut.kMin.z) arOut.kMin.z = p.z;
-        if (p.x > arOut.kMax.x) arOut.kMax.x = p.x;
-        if (p.y > arOut.kMax.y) arOut.kMax.y = p.y;
-        if (p.z > arOut.kMax.z) arOut.kMax.z = p.z;
+        arOut.kMin = SeamMinPt(arOut.kMin, arOut.vPos[v]);
+        arOut.kMax = SeamMaxPt(arOut.kMax, arOut.vPos[v]);
     }
     return true;
 }
@@ -2649,6 +2596,31 @@ static inline UInt32 SeamHashCell(int ix, int iy, int iz)
     return ((UInt32)ix * 73856093u) ^ ((UInt32)iy * 19349663u) ^ ((UInt32)iz * 83492791u);
 }
 
+static inline void SeamGatherCellHits(
+    const std::vector<SeamGridEntry>& arEntries,
+    const std::vector<int>& arHeads,
+    UInt32 auiMask,
+    const NiPoint3& arPos,
+    float afInvCell,
+    std::vector<int>& arHits)
+{
+    arHits.clear();
+    int cx, cy, cz;
+    if (!SeamGridCoord(arPos.x, afInvCell, cx)
+        || !SeamGridCoord(arPos.y, afInvCell, cy)
+        || !SeamGridCoord(arPos.z, afInvCell, cz))
+        return;
+    for (int dz = -1; dz <= 1; dz++)
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int nx = cx + dx, ny = cy + dy, nz = cz + dz;
+                for (int e = arHeads[SeamHashCell(nx, ny, nz) & auiMask]; e >= 0; e = arEntries[e].iNext)
+                    if (arEntries[e].ix == nx && arEntries[e].iy == ny && arEntries[e].iz == nz)
+                        arHits.push_back(e);
+            }
+}
+
 static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
 {
     if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
@@ -2657,10 +2629,13 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
     const float fCoincSqr = 1e-8f;
     // Extra margin so coincident UV-split twins within 1e-4 of a matched source vertex are still indexed.
     const float fInsertMargin = afTol + 1e-3f;
+    const NiPoint3 kTolPad(afTol, afTol, afTol);
+    const NiPoint3 kInsPad(fInsertMargin, fInsertMargin, fInsertMargin);
     const float fInvCell = 1.0f / afTol;
 
     std::vector<SeamGridEntry> vEntries;
     std::vector<int> vHeads;
+    std::vector<int> vHits;
 
     for (size_t d = 0; d < arDstTier.size(); d++)
     {
@@ -2676,14 +2651,8 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             if (!SeamBoxesOverlap(rSrc, rDst, afTol))
                 continue;
 
-            const NiPoint3 kDstBoxMin(
-                rDst.kMin.x > rSrc.kMin.x - afTol ? rDst.kMin.x : rSrc.kMin.x - afTol,
-                rDst.kMin.y > rSrc.kMin.y - afTol ? rDst.kMin.y : rSrc.kMin.y - afTol,
-                rDst.kMin.z > rSrc.kMin.z - afTol ? rDst.kMin.z : rSrc.kMin.z - afTol);
-            const NiPoint3 kDstBoxMax(
-                rDst.kMax.x < rSrc.kMax.x + afTol ? rDst.kMax.x : rSrc.kMax.x + afTol,
-                rDst.kMax.y < rSrc.kMax.y + afTol ? rDst.kMax.y : rSrc.kMax.y + afTol,
-                rDst.kMax.z < rSrc.kMax.z + afTol ? rDst.kMax.z : rSrc.kMax.z + afTol);
+            const NiPoint3 kDstBoxMin = SeamMaxPt(rDst.kMin, rSrc.kMin - kTolPad);
+            const NiPoint3 kDstBoxMax = SeamMinPt(rDst.kMax, rSrc.kMax + kTolPad);
             if (!bHasQueryBox)
             {
                 kQueryMin = kDstBoxMin;
@@ -2692,23 +2661,17 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             }
             else
             {
-                if (kDstBoxMin.x < kQueryMin.x) kQueryMin.x = kDstBoxMin.x;
-                if (kDstBoxMin.y < kQueryMin.y) kQueryMin.y = kDstBoxMin.y;
-                if (kDstBoxMin.z < kQueryMin.z) kQueryMin.z = kDstBoxMin.z;
-                if (kDstBoxMax.x > kQueryMax.x) kQueryMax.x = kDstBoxMax.x;
-                if (kDstBoxMax.y > kQueryMax.y) kQueryMax.y = kDstBoxMax.y;
-                if (kDstBoxMax.z > kQueryMax.z) kQueryMax.z = kDstBoxMax.z;
+                kQueryMin = SeamMinPt(kQueryMin, kDstBoxMin);
+                kQueryMax = SeamMaxPt(kQueryMax, kDstBoxMax);
             }
 
-            const NiPoint3 kSrcBoxMin(kDstBoxMin.x - fInsertMargin, kDstBoxMin.y - fInsertMargin, kDstBoxMin.z - fInsertMargin);
-            const NiPoint3 kSrcBoxMax(kDstBoxMax.x + fInsertMargin, kDstBoxMax.y + fInsertMargin, kDstBoxMax.z + fInsertMargin);
+            const NiPoint3 kSrcBoxMin = kDstBoxMin - kInsPad;
+            const NiPoint3 kSrcBoxMax = kDstBoxMax + kInsPad;
             const UInt32 uiSrcVerts = (UInt32)rSrc.vPos.size();
             for (UInt32 v = 0; v < uiSrcVerts; v++)
             {
                 const NiPoint3& kSP = rSrc.vPos[v];
-                if (kSP.x < kSrcBoxMin.x || kSP.x > kSrcBoxMax.x
-                    || kSP.y < kSrcBoxMin.y || kSP.y > kSrcBoxMax.y
-                    || kSP.z < kSrcBoxMin.z || kSP.z > kSrcBoxMax.z)
+                if (!SeamPointInBox(kSP, kSrcBoxMin, kSrcBoxMax))
                     continue;
                 int ix, iy, iz;
                 if (!SeamGridCoord(kSP.x, fInvCell, ix)
@@ -2741,46 +2704,24 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             if (rDst.vWelded[u])
                 continue;
             const NiPoint3& kP = rDst.vPos[u];
-            if (kP.x < kQueryMin.x || kP.x > kQueryMax.x
-                || kP.y < kQueryMin.y || kP.y > kQueryMax.y
-                || kP.z < kQueryMin.z || kP.z > kQueryMax.z)
-                continue;
-            int cx, cy, cz;
-            if (!SeamGridCoord(kP.x, fInvCell, cx)
-                || !SeamGridCoord(kP.y, fInvCell, cy)
-                || !SeamGridCoord(kP.z, fInvCell, cz))
+            if (!SeamPointInBox(kP, kQueryMin, kQueryMax))
                 continue;
 
             float fBestSqr = fTolSqr;
             int iBestMesh = -1;
             UInt32 uiBestVert = 0;
-
-            for (int dz = -1; dz <= 1; dz++)
+            SeamGatherCellHits(vEntries, vHeads, uiMask, kP, fInvCell, vHits);
+            for (size_t h = 0; h < vHits.size(); h++)
             {
-                for (int dy = -1; dy <= 1; dy++)
+                const SeamGridEntry& rE = vEntries[vHits[h]];
+                float fDistSqr = (kP - arSrcTier[rE.iMesh].vPos[rE.uiVert]).SqrLength();
+                if (fDistSqr < fBestSqr)
                 {
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        int nx = cx + dx;
-                        int ny = cy + dy;
-                        int nz = cz + dz;
-                        for (int e = vHeads[SeamHashCell(nx, ny, nz) & uiMask]; e >= 0; e = vEntries[e].iNext)
-                        {
-                            const SeamGridEntry& rE = vEntries[e];
-                            if (rE.ix != nx || rE.iy != ny || rE.iz != nz)
-                                continue;
-                            float fDistSqr = (kP - arSrcTier[rE.iMesh].vPos[rE.uiVert]).SqrLength();
-                            if (fDistSqr < fBestSqr)
-                            {
-                                fBestSqr = fDistSqr;
-                                iBestMesh = rE.iMesh;
-                                uiBestVert = rE.uiVert;
-                            }
-                        }
-                    }
+                    fBestSqr = fDistSqr;
+                    iBestMesh = rE.iMesh;
+                    uiBestVert = rE.uiVert;
                 }
             }
-
             if (iBestMesh < 0)
                 continue;
 
@@ -2788,32 +2729,14 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
             SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
             const NiPoint3& kRefPos = rBestSrc.vPos[uiBestVert];
             NiPoint3 kSrcNorm = SeamGetPosedNormal(rBestSrc, uiBestVert);
-            int rx, ry, rz;
-            if (SeamGridCoord(kRefPos.x, fInvCell, rx)
-                && SeamGridCoord(kRefPos.y, fInvCell, ry)
-                && SeamGridCoord(kRefPos.z, fInvCell, rz))
+            SeamGatherCellHits(vEntries, vHeads, uiMask, kRefPos, fInvCell, vHits);
+            for (size_t h = 0; h < vHits.size(); h++)
             {
-                for (int dz = -1; dz <= 1; dz++)
-                {
-                    for (int dy = -1; dy <= 1; dy++)
-                    {
-                        for (int dx = -1; dx <= 1; dx++)
-                        {
-                            int nx = rx + dx;
-                            int ny = ry + dy;
-                            int nz = rz + dz;
-                            for (int e = vHeads[SeamHashCell(nx, ny, nz) & uiMask]; e >= 0; e = vEntries[e].iNext)
-                            {
-                                const SeamGridEntry& rE = vEntries[e];
-                                if (rE.iMesh != iBestMesh || rE.uiVert == uiBestVert
-                                    || rE.ix != nx || rE.iy != ny || rE.iz != nz)
-                                    continue;
-                                if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr)
-                                    kSrcNorm += SeamGetPosedNormal(rBestSrc, rE.uiVert);
-                            }
-                        }
-                    }
-                }
+                const SeamGridEntry& rE = vEntries[vHits[h]];
+                if (rE.iMesh != iBestMesh || rE.uiVert == uiBestVert)
+                    continue;
+                if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr)
+                    kSrcNorm += SeamGetPosedNormal(rBestSrc, rE.uiVert);
             }
             if (kSrcNorm.Unitize() == 0.0f)
                 continue;
@@ -2823,7 +2746,7 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
                 continue;
 
             // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
-            NiPoint3 kNewBind = SeamMat3MulVecTranspose(rDst.vBindLinear[u], kSrcNorm);
+            NiPoint3 kNewBind = rDst.vBindLinear[u].Transpose() * kSrcNorm;
             if (kNewBind.Unitize() == 0.0f)
                 continue;
 
@@ -2836,21 +2759,39 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
     }
 }
 
+static void SeamCloneVertexArrays(NiGeometryData* apSrc, NiPoint3*& apV, NiPoint3*& apN, NiColorA*& apC, NiPoint2*& apT)
+{
+    const UInt16 uiVerts = apSrc->GetVertexCount();
+    const UInt32 uiUVCount = (UInt32)uiVerts * (UInt32)apSrc->GetTextureSets();
+    apV = (uiVerts && apSrc->GetVertices()) ? new NiPoint3[uiVerts] : 0;
+    apN = (uiVerts && apSrc->GetNormals()) ? new NiPoint3[uiVerts] : 0;
+    apC = (uiVerts && apSrc->GetColors()) ? new NiColorA[uiVerts] : 0;
+    apT = (uiUVCount && apSrc->GetTextures()) ? new NiPoint2[uiUVCount] : 0;
+    if (apV) memcpy(apV, apSrc->GetVertices(), uiVerts * sizeof(NiPoint3));
+    if (apN) memcpy(apN, apSrc->GetNormals(), uiVerts * sizeof(NiPoint3));
+    if (apC) memcpy(apC, apSrc->GetColors(), uiVerts * sizeof(NiColorA));
+    if (apT) memcpy(apT, apSrc->GetTextures(), uiUVCount * sizeof(NiPoint2));
+}
+
 static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
 {
     if (!apSrc)
         return 0;
-    const UInt16 uiVerts = apSrc->GetVertexCount();
-    const UInt16 uiTexSets = apSrc->GetTextureSets();
-    const NiGeometryData::DataFlags eNBT = apSrc->GetNormalBinormalTangentMethod();
-
     const bool bIsShape = apSrc->IsKindOf(&NiTriShapeData::ms_RTTI);
     const bool bIsStrips = !bIsShape && apSrc->IsKindOf(&NiTriStripsData::ms_RTTI);
     if (!bIsShape && !bIsStrips)
         return apSrc->CreateDeepCopy();
 
+    const UInt16 uiVerts = apSrc->GetVertexCount();
+    const UInt16 uiTexSets = apSrc->GetTextureSets();
+    const NiGeometryData::DataFlags eNBT = apSrc->GetNormalBinormalTangentMethod();
     NiTriBasedGeomData* pTriSrc = (NiTriBasedGeomData*)apSrc;
     const UInt16 uiTris = pTriSrc->GetTriangleCount();
+    NiPoint3* pV = 0;
+    NiPoint3* pN = 0;
+    NiColorA* pC = 0;
+    NiPoint2* pT = 0;
+    NiTriBasedGeomData* pCopy = 0;
 
     if (bIsShape)
     {
@@ -2859,56 +2800,32 @@ static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
         const UInt16* pSrcTris = pShapeSrc->GetTriList();
         if (!pSrcTris || !uiTriListLen)
             return apSrc->CreateDeepCopy();
-        NiPoint3* pV = (uiVerts && apSrc->GetVertices()) ? new NiPoint3[uiVerts] : 0;
-        NiPoint3* pN = (uiVerts && apSrc->GetNormals()) ? new NiPoint3[uiVerts] : 0;
-        NiColorA* pC = (uiVerts && apSrc->GetColors()) ? new NiColorA[uiVerts] : 0;
-        UInt32 uiUVCount = (UInt32)uiVerts * (UInt32)uiTexSets;
-        NiPoint2* pT = (uiUVCount && apSrc->GetTextures()) ? new NiPoint2[uiUVCount] : 0;
+        SeamCloneVertexArrays(apSrc, pV, pN, pC, pT);
         UInt16* pTris = new UInt16[uiTriListLen];
-        if (pV) memcpy(pV, apSrc->GetVertices(), uiVerts * sizeof(NiPoint3));
-        if (pN) memcpy(pN, apSrc->GetNormals(), uiVerts * sizeof(NiPoint3));
-        if (pC) memcpy(pC, apSrc->GetColors(), uiVerts * sizeof(NiColorA));
-        if (pT) memcpy(pT, apSrc->GetTextures(), uiUVCount * sizeof(NiPoint2));
         memcpy(pTris, pSrcTris, uiTriListLen * sizeof(UInt16));
-
-        NiTriShapeData* pCopy = new NiTriShapeData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, pTris);
-        pCopy->SetBound(apSrc->GetBound());
-        pCopy->SetKeepFlags(apSrc->GetKeepFlags());
-        pCopy->SetCompressFlags(apSrc->GetCompressFlags());
-        pCopy->SetAdditionalGeometryData(apSrc->GetAdditionalGeometryData());
-        pCopy->SetActiveVertexCount(apSrc->GetActiveVertexCount());
-        pCopy->SetActiveTriangleCount(pTriSrc->GetActiveTriangleCount());
-        pCopy->SetConsistency(apSrc->GetConsistency());
-        return pCopy;
+        pCopy = new NiTriShapeData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, pTris);
+    }
+    else
+    {
+        NiTriStripsData* pStripsSrc = (NiTriStripsData*)apSrc;
+        const UInt16 uiStrips = pStripsSrc->GetStripCount();
+        const UInt16* pSrcLens = pStripsSrc->GetStripLengths();
+        const UInt16* pSrcLists = pStripsSrc->GetStripLists();
+        UInt32 uiListSum = 0;
+        if (pSrcLens)
+            for (UInt16 s = 0; s < uiStrips; s++)
+                uiListSum += pSrcLens[s];
+        if (!uiStrips || !pSrcLens || !pSrcLists || !uiListSum)
+            return apSrc->CreateDeepCopy();
+        SeamCloneVertexArrays(apSrc, pV, pN, pC, pT);
+        // NiTriStripsData::~NiTriStripsData releases strip lengths with NiFree and strip lists with delete[].
+        UInt16* pLens = NiAlloc(UInt16, uiStrips);
+        UInt16* pLists = new UInt16[uiListSum];
+        memcpy(pLens, pSrcLens, uiStrips * sizeof(UInt16));
+        memcpy(pLists, pSrcLists, uiListSum * sizeof(UInt16));
+        pCopy = new NiTriStripsData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, uiStrips, pLens, pLists);
     }
 
-    NiTriStripsData* pStripsSrc = (NiTriStripsData*)apSrc;
-    const UInt16 uiStrips = pStripsSrc->GetStripCount();
-    const UInt16* pSrcLens = pStripsSrc->GetStripLengths();
-    const UInt16* pSrcLists = pStripsSrc->GetStripLists();
-    UInt32 uiListSum = 0;
-    if (pSrcLens)
-        for (UInt16 s = 0; s < uiStrips; s++)
-            uiListSum += pSrcLens[s];
-    if (!uiStrips || !pSrcLens || !pSrcLists || !uiListSum)
-        return apSrc->CreateDeepCopy();
-
-    NiPoint3* pV = (uiVerts && apSrc->GetVertices()) ? new NiPoint3[uiVerts] : 0;
-    NiPoint3* pN = (uiVerts && apSrc->GetNormals()) ? new NiPoint3[uiVerts] : 0;
-    NiColorA* pC = (uiVerts && apSrc->GetColors()) ? new NiColorA[uiVerts] : 0;
-    UInt32 uiUVCount = (UInt32)uiVerts * (UInt32)uiTexSets;
-    NiPoint2* pT = (uiUVCount && apSrc->GetTextures()) ? new NiPoint2[uiUVCount] : 0;
-    // NiTriStripsData::~NiTriStripsData releases strip lengths with NiFree and strip lists with delete[].
-    UInt16* pLens = NiAlloc(UInt16, uiStrips);
-    UInt16* pLists = new UInt16[uiListSum];
-    if (pV) memcpy(pV, apSrc->GetVertices(), uiVerts * sizeof(NiPoint3));
-    if (pN) memcpy(pN, apSrc->GetNormals(), uiVerts * sizeof(NiPoint3));
-    if (pC) memcpy(pC, apSrc->GetColors(), uiVerts * sizeof(NiColorA));
-    if (pT) memcpy(pT, apSrc->GetTextures(), uiUVCount * sizeof(NiPoint2));
-    memcpy(pLens, pSrcLens, uiStrips * sizeof(UInt16));
-    memcpy(pLists, pSrcLists, uiListSum * sizeof(UInt16));
-
-    NiTriStripsData* pCopy = new NiTriStripsData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, uiStrips, pLens, pLists);
     pCopy->SetBound(apSrc->GetBound());
     pCopy->SetKeepFlags(apSrc->GetKeepFlags());
     pCopy->SetCompressFlags(apSrc->GetCompressFlags());
