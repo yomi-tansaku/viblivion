@@ -249,8 +249,9 @@ namespace
 
             if (FileFinder::pFinder->Exist(acPath, 0, FileFinder::SKIP_NONE, 0xFFFFFFFFu) != FileFinder::NOTFOUND)
             {
+                NiTexture::FormatPrefs kPrefs;
                 NiPointer<NiSourceTexture> spTexture =
-                    NiSourceTexture::Create(acPath, NiSourceTexture::ms_kDefaultPrefs, true);
+                    NiSourceTexture::Create(acPath, kPrefs, true);
                 if (spTexture)
                     return spTexture;
             }
