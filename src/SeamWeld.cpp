@@ -28,6 +28,7 @@
 #include "RenderThread.h"
 #include "TESShared/TESObjectREFR.h"
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 #include <vector>
 
@@ -1233,14 +1234,393 @@ static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
     return pCopy;
 }
 
-static void SeamCommitMeshPose(SeamMeshPose& arPose)
+enum
 {
-    if (arPose.vDirtyWrites.empty() || !arPose.pGeom)
+    kSeamStampCap = 128,
+    kSeamCacheCap = 64,
+    kSeamCacheMaxSrc = 4
+};
+
+struct SeamStampEntry
+{
+    const TESObjectREFR* pRef;
+    UInt32 uiFormID;
+    const NiNode* pRoot;
+    UInt32 uiGeomCount;
+    uint64_t uiHash;
+};
+
+struct SeamCacheKey
+{
+    int iTier;
+    const NiGeometryData* pDstData;
+    UInt32 uiDstVerts;
+    const NiSkinPartition* pDstPart;
+    const BSShaderPPLightingProperty::TangentSpaceData* pDstTan;
+    bool bHasTBN;
+    UInt32 uiSrcCount;
+    const NiGeometryData* apSrcData[kSeamCacheMaxSrc];
+    UInt32 auiSrcVerts[kSeamCacheMaxSrc];
+};
+
+struct SeamCacheEntry
+{
+    bool bUsed;
+    bool bNoOp;
+    bool bHasTBN;
+    UInt32 uiLastUse;
+    SeamCacheKey kKey;
+    // Plain pointers avoid static NiPointer destructors running after Gamebryo heap teardown.
+    NiGeometryData* pOutData;
+    NiSkinPartition* pOutPart;
+    BSShaderPPLightingProperty::TangentSpaceData* pOutTan;
+};
+
+struct SeamCacheHit
+{
+    bool bNoOp;
+    bool bHasTBN;
+    NiPointer<NiGeometryData> spOutData;
+    NiPointer<NiSkinPartition> spOutPart;
+    NiPointer<BSShaderPPLightingProperty::TangentSpaceData> spOutTan;
+
+    SeamCacheHit() : bNoOp(false), bHasTBN(false) {}
+};
+
+struct SeamCachePlan
+{
+    bool bCanCache;
+    bool bHit;
+    SeamCacheKey kKey;
+    SeamCacheHit kHit;
+
+    SeamCachePlan() : bCanCache(false), bHit(false) { memset(&kKey, 0, sizeof(kKey)); }
+};
+
+static SeamStampEntry s_akWeldStamps[kSeamStampCap];
+static SeamCacheEntry s_akWeldCache[kSeamCacheCap];
+static UInt32 s_uiSeamCacheTick;
+
+static inline uint64_t SeamHashMixU64(uint64_t auiHash, uint64_t auiVal)
+{
+    return (auiHash ^ auiVal) * 1099511628211ull;
+}
+
+static inline uint64_t SeamHashMixPtr(uint64_t auiHash, const void* apPtr)
+{
+    return SeamHashMixU64(auiHash, (uint64_t)(uintptr_t)apPtr);
+}
+
+static inline UInt32 SeamStampSlot(const NiNode* apRoot)
+{
+    uint64_t uiKey = (uint64_t)(uintptr_t)apRoot;
+    return (UInt32)(((uiKey >> 4) * 0x9E3779B97F4A7C15ull) >> 57) & (kSeamStampCap - 1);
+}
+
+static inline void SeamSyncOnce(bool& arRtSynced)
+{
+    if (!arRtSynced)
+    {
+        // Wait for any in-flight render-thread frame before swapping live data, skin, buffers, or TBN arrays.
+        RenderThreadTouch(RT_TOUCH_GENERAL);
+        arRtSynced = true;
+    }
+}
+
+static bool SeamGetTBNProp(NiTriBasedGeom* apGeom, BSShaderPPLightingProperty*& arpPP,
+                           BSShaderPPLightingProperty::TangentSpaceData*& arpTan)
+{
+    BSShaderProperty* pShade = (BSShaderProperty*)apGeom->GetProperty(NiProperty::SHADE);
+    arpPP = (pShade && (SInt32)pShade->GetShaderPropertyType() >= 5 && (SInt32)pShade->GetShaderPropertyType() <= 10)
+                ? (BSShaderPPLightingProperty*)pShade
+                : 0;
+    if (!arpPP || arpPP->GetFlag(BSShaderPPLightingProperty::PPLSP_FLAG_MODELSPACENORMALS))
+    {
+        arpTan = 0;
+        return false;
+    }
+    arpTan = arpPP->GetExtraDataPointers();
+    if (!arpTan || !arpTan->pTangentExtraData || !arpTan->pBinormalExtraData)
+    {
+        arpTan = 0;
+        return false;
+    }
+    return true;
+}
+
+static uint64_t SeamComputeTreeHash(const std::vector<NiTriBasedGeom*> aaRawGeoms[SEAM_TIER_COUNT], UInt32& auiCount)
+{
+    uint64_t uiHash = 14695981039346656037ull;
+    UInt32 uiCount = 0;
+    for (int t = 0; t < SEAM_TIER_COUNT; t++)
+    {
+        uiHash = SeamHashMixU64(uiHash, (uint64_t)t);
+        for (size_t i = 0; i < aaRawGeoms[t].size(); i++)
+        {
+            NiTriBasedGeom* pGeom = aaRawGeoms[t][i];
+            BSShaderPPLightingProperty* pPP = 0;
+            BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
+            SeamGetTBNProp(pGeom, pPP, pTan);
+            uiHash = SeamHashMixPtr(uiHash, pGeom);
+            uiHash = SeamHashMixPtr(uiHash, pGeom->GetModelData());
+            uiHash = SeamHashMixPtr(uiHash, pGeom->GetSkinInstance());
+            uiHash = SeamHashMixPtr(uiHash, pGeom->GetProperty(NiProperty::SHADE));
+            uiHash = SeamHashMixPtr(uiHash, pTan);
+            ++uiCount;
+        }
+    }
+    auiCount = uiCount;
+    return uiHash;
+}
+
+static bool SeamIsCachedOutput(const NiGeometryData* apData)
+{
+    for (int i = 0; i < kSeamCacheCap; i++)
+    {
+        if (s_akWeldCache[i].bUsed && !s_akWeldCache[i].bNoOp && s_akWeldCache[i].pOutData == apData)
+            return true;
+    }
+    return false;
+}
+
+static bool SeamCacheKeysEqual(const SeamCacheKey& arA, const SeamCacheKey& arB)
+{
+    if (arA.iTier != arB.iTier || arA.pDstData != arB.pDstData || arA.uiDstVerts != arB.uiDstVerts ||
+        arA.pDstPart != arB.pDstPart || arA.pDstTan != arB.pDstTan || arA.bHasTBN != arB.bHasTBN ||
+        arA.uiSrcCount != arB.uiSrcCount)
+        return false;
+    for (UInt32 i = 0; i < arA.uiSrcCount; i++)
+    {
+        if (arA.apSrcData[i] != arB.apSrcData[i] || arA.auiSrcVerts[i] != arB.auiSrcVerts[i])
+            return false;
+    }
+    return true;
+}
+
+static bool SeamBuildCacheKey(int aiTier, NiTriBasedGeom* apGeom, const std::vector<NiTriBasedGeom*>& arSrcGeoms,
+                              SeamCacheKey& arKey)
+{
+    memset(&arKey, 0, sizeof(arKey));
+    if (!apGeom || arSrcGeoms.empty() || arSrcGeoms.size() > kSeamCacheMaxSrc)
+        return false;
+    NiGeometryData* pDstData = apGeom->GetModelData();
+    // Require shared unwelded meshes (refcount > 1) so freed unique meshes cannot alias cache keys.
+    if (!pDstData || !pDstData->GetNormals() || pDstData->GetConsistency() == NiGeometryData::VOLATILE ||
+        pDstData->GetRefCount() <= 1 || SeamIsCachedOutput(pDstData))
+        return false;
+
+    arKey.iTier = aiTier;
+    arKey.pDstData = pDstData;
+    arKey.uiDstVerts = pDstData->GetVertexCount();
+    NiSkinInstance* pSkin = apGeom->GetSkinInstance();
+    arKey.pDstPart = pSkin ? pSkin->GetSkinPartition() : 0;
+
+    BSShaderPPLightingProperty* pPP = 0;
+    BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
+    arKey.bHasTBN = SeamGetTBNProp(apGeom, pPP, pTan);
+    arKey.pDstTan = arKey.bHasTBN ? pTan : 0;
+
+    arKey.uiSrcCount = (UInt32)arSrcGeoms.size();
+    for (UInt32 i = 0; i < arKey.uiSrcCount; i++)
+    {
+        NiGeometryData* pSrcData = arSrcGeoms[i] ? arSrcGeoms[i]->GetModelData() : 0;
+        if (!pSrcData || !pSrcData->GetNormals() || pSrcData->GetRefCount() <= 1)
+            return false;
+        arKey.apSrcData[i] = pSrcData;
+        arKey.auiSrcVerts[i] = pSrcData->GetVertexCount();
+    }
+    // Sort source entries so differing child order shares one cache slot.
+    for (UInt32 i = 1; i < arKey.uiSrcCount; i++)
+    {
+        const NiGeometryData* pData = arKey.apSrcData[i];
+        UInt32 uiVerts = arKey.auiSrcVerts[i];
+        UInt32 j = i;
+        while (j > 0 && arKey.apSrcData[j - 1] > pData)
+        {
+            arKey.apSrcData[j] = arKey.apSrcData[j - 1];
+            arKey.auiSrcVerts[j] = arKey.auiSrcVerts[j - 1];
+            --j;
+        }
+        arKey.apSrcData[j] = pData;
+        arKey.auiSrcVerts[j] = uiVerts;
+    }
+    return true;
+}
+
+static bool SeamCacheLookup(const SeamCacheKey& arKey, SeamCacheHit& arHit)
+{
+    for (int i = 0; i < kSeamCacheCap; i++)
+    {
+        SeamCacheEntry& rE = s_akWeldCache[i];
+        if (!rE.bUsed || !SeamCacheKeysEqual(rE.kKey, arKey))
+            continue;
+        rE.uiLastUse = ++s_uiSeamCacheTick;
+        arHit.bNoOp = rE.bNoOp;
+        arHit.bHasTBN = rE.bHasTBN;
+        arHit.spOutData = rE.pOutData;
+        arHit.spOutPart = rE.pOutPart;
+        arHit.spOutTan = rE.pOutTan;
+        return true;
+    }
+    return false;
+}
+
+static void SeamCachePut(const SeamCacheKey& arKey, bool abNoOp, bool abHasTBN, NiGeometryData* apOutData,
+                         NiSkinPartition* apOutPart, BSShaderPPLightingProperty::TangentSpaceData* apOutTan)
+{
+    int iVictim = -1;
+    UInt32 uiOldestAge = 0;
+    const UInt32 uiNow = ++s_uiSeamCacheTick;
+    for (int i = 0; i < kSeamCacheCap; i++)
+    {
+        SeamCacheEntry& rE = s_akWeldCache[i];
+        if (rE.bUsed && SeamCacheKeysEqual(rE.kKey, arKey))
+        {
+            iVictim = i;
+            break;
+        }
+        if (!rE.bUsed)
+        {
+            iVictim = i;
+            break;
+        }
+        UInt32 uiAge = uiNow - rE.uiLastUse;
+        if (uiAge >= uiOldestAge)
+        {
+            uiOldestAge = uiAge;
+            iVictim = i;
+        }
+    }
+    if (iVictim < 0)
         return;
+
+    if (!abNoOp)
+    {
+        if (apOutData)
+            apOutData->IncRefCount();
+        if (apOutPart)
+            apOutPart->IncRefCount();
+        if (apOutTan)
+            apOutTan->IncRefCount();
+    }
+    SeamCacheEntry& rSlot = s_akWeldCache[iVictim];
+    if (rSlot.bUsed)
+    {
+        if (rSlot.pOutData)
+            rSlot.pOutData->DecRefCount();
+        if (rSlot.pOutPart)
+            rSlot.pOutPart->DecRefCount();
+        if (rSlot.pOutTan)
+            rSlot.pOutTan->DecRefCount();
+    }
+    rSlot.bUsed = true;
+    rSlot.bNoOp = abNoOp;
+    rSlot.bHasTBN = abHasTBN;
+    rSlot.uiLastUse = uiNow;
+    rSlot.kKey = arKey;
+    rSlot.pOutData = abNoOp ? 0 : apOutData;
+    rSlot.pOutPart = abNoOp ? 0 : apOutPart;
+    rSlot.pOutTan = abNoOp ? 0 : apOutTan;
+}
+
+static bool SeamHasCacheMiss(const std::vector<SeamCachePlan>& arPlans)
+{
+    for (size_t i = 0; i < arPlans.size(); i++)
+    {
+        if (!arPlans[i].bHit)
+            return true;
+    }
+    return false;
+}
+
+static NiPointer<BSShaderPPLightingProperty> SeamClonePP(BSShaderPPLightingProperty* apPP)
+{
+    NiCloningProcess kProc;
+    NiPointer<BSShaderPPLightingProperty> spClone = (BSShaderPPLightingProperty*)apPP->Clone(kProc);
+    if (!spClone)
+        return 0;
+    // BSShaderLightingProperty::CopyMembers omits lighting metadata; copy scalar fields here.
+    spClone->fForcedDarkness = apPP->fForcedDarkness;
+    spClone->uiReferenceID = apPP->uiReferenceID;
+    return spClone;
+}
+
+static BSShaderPPLightingProperty* SeamSwapPP(NiTriBasedGeom* apGeom, BSShaderPPLightingProperty* apOldPP,
+                                              BSShaderPPLightingProperty* apNewPP)
+{
+    bool bRelight = !apOldPP->kLights.IsEmpty() && apGeom->GetParent();
+    ShadowSceneNode* pSSN = bRelight ? BSShaderManager::GetShadowSceneNode(0) : 0;
+    if (pSSN)
+        pSSN->RemoveObject(apGeom->GetParent());
+    apGeom->DetachProperty(apOldPP);
+    apGeom->AttachProperty(apNewPP);
+    apGeom->UpdateProperties();
+    if (pSSN)
+        pSSN->AddObject(apGeom->GetParent());
+    return apNewPP;
+}
+
+static void SeamAttachSkinPartition(NiTriBasedGeom* apGeom, NiSkinInstance* apSkin, NiSkinData* apSkinData,
+                                    NiSkinPartition* apPartition)
+{
+    UInt32 uiBones = apSkinData->GetBoneCount();
+    NiAVObject** ppBones = uiBones ? new NiAVObject*[uiBones] : 0;
+    if (uiBones)
+        memcpy(ppBones, apSkin->GetBones(), uiBones * sizeof(NiAVObject*));
+    NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(apSkinData, apSkin->GetRootParent(), ppBones);
+    spNewSkin->SetSkinPartition(apPartition);
+    apGeom->SetSkinInstance(spNewSkin);
+}
+
+static bool SeamApplyCachedMesh(NiTriBasedGeom* apGeom, const SeamCacheHit& arHit, bool& arRtSynced)
+{
+    if (arHit.bNoOp)
+        return true;
+    if (!apGeom || !arHit.spOutData)
+        return false;
+
+    NiSkinInstance* pSkin = apGeom->GetSkinInstance();
+    NiSkinData* pSkinData = (pSkin && arHit.spOutPart) ? pSkin->GetSkinData() : 0;
+
+    BSShaderPPLightingProperty* pPP = 0;
+    BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
+    bool bApplyTBN = arHit.bHasTBN && arHit.spOutTan && SeamGetTBNProp(apGeom, pPP, pTan) && pTan != arHit.spOutTan;
+
+    NiPointer<BSShaderPPLightingProperty> spPPClone;
+    if (bApplyTBN && pPP->GetRefCount() > 1)
+    {
+        spPPClone = SeamClonePP(pPP);
+        if (!spPPClone)
+            return false;
+    }
+
+    SeamSyncOnce(arRtSynced);
+    apGeom->SetModelData(arHit.spOutData);
+    if (pSkin && pSkinData && arHit.spOutPart)
+        SeamAttachSkinPartition(apGeom, pSkin, pSkinData, arHit.spOutPart);
+    if (bApplyTBN)
+    {
+        if (spPPClone)
+            pPP = SeamSwapPP(apGeom, pPP, spPPClone);
+        pPP->StoreExtraDataPointers(arHit.spOutTan);
+    }
+    return true;
+}
+
+static bool SeamCommitMeshPose(SeamMeshPose& arPose, bool& arRtSynced, const SeamCachePlan* apPlan)
+{
+    if (!arPose.pGeom)
+        return true;
+    if (arPose.vDirtyWrites.empty())
+    {
+        if (apPlan && apPlan->bCanCache)
+            SeamCachePut(apPlan->kKey, true, false, 0, 0, 0);
+        return true;
+    }
     NiTriBasedGeom* pGeom = arPose.pGeom;
     NiGeometryData* pData = pGeom->GetModelData();
     if (!pData || !pData->GetNormals())
-        return;
+        return true;
     const UInt32 uiVerts = pData->GetVertexCount();
 
     // Clone all shared mesh/skin/TBN state up front so a failed allocation leaves pGeom untouched.
@@ -1250,10 +1630,10 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
     {
         spDataCopy = SeamCloneGeometryData(pData);
         if (!spDataCopy)
-            return;
+            return false;
         pTargetData = (NiGeometryData*)(NiObject*)spDataCopy;
         if (!pTargetData->GetNormals())
-            return;
+            return false;
     }
 
     NiSkinInstance* pSkin = pGeom->GetSkinInstance();
@@ -1268,54 +1648,41 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         {
             spPartCopy = pSkin->GetSkinPartition()->CloneFast();
             if (!spPartCopy)
-                return;
+                return false;
         }
         else
             bCloneSkin = false;
     }
 
-    BSShaderProperty* pShade = (BSShaderProperty*)pGeom->GetProperty(NiProperty::SHADE);
-    BSShaderPPLightingProperty* pPP =
-        (pShade && (SInt32)pShade->GetShaderPropertyType() >= 5 && (SInt32)pShade->GetShaderPropertyType() <= 10)
-            ? (BSShaderPPLightingProperty*)pShade
-            : 0;
-    bool bUpdateTBN = pPP && !pPP->GetFlag(BSShaderPPLightingProperty::PPLSP_FLAG_MODELSPACENORMALS) &&
-                      pPP->GetExtraDataPointers() && pPP->GetExtraDataPointers()->pTangentExtraData &&
-                      pPP->GetExtraDataPointers()->pBinormalExtraData;
+    BSShaderPPLightingProperty* pPP = 0;
+    BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
+    bool bUpdateTBN = SeamGetTBNProp(pGeom, pPP, pTan);
 
     NiPointer<BSShaderPPLightingProperty> spPPClone;
     if (bUpdateTBN && pPP->GetRefCount() > 1)
     {
-        NiCloningProcess kProc;
-        spPPClone = (BSShaderPPLightingProperty*)pPP->Clone(kProc);
+        spPPClone = SeamClonePP(pPP);
         if (!spPPClone)
-            return;
-        // BSShaderLightingProperty::CopyMembers omits lighting metadata; copy scalar fields here.
-        spPPClone->fForcedDarkness = pPP->fForcedDarkness;
-        spPPClone->uiReferenceID = pPP->uiReferenceID;
+            return false;
     }
 
-    // Wait for any in-flight render-thread frame before swapping live data, skin, buffers, or TBN arrays.
-    RenderThreadTouch(RT_TOUCH_GENERAL);
+    SeamSyncOnce(arRtSynced);
 
     if (spDataCopy)
     {
         pGeom->SetModelData(pTargetData);
         pData = pTargetData;
     }
+    NiSkinPartition* pOutPart = 0;
     if (bCloneSkin)
     {
-        UInt32 uiBones = pSkinData->GetBoneCount();
-        NiAVObject** ppBones = uiBones ? new NiAVObject*[uiBones] : 0;
-        if (uiBones)
-            memcpy(ppBones, pSkin->GetBones(), uiBones * sizeof(NiAVObject*));
-        NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
-        spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
-        pGeom->SetSkinInstance(spNewSkin);
+        pOutPart = (NiSkinPartition*)(NiObject*)spPartCopy;
+        SeamAttachSkinPartition(pGeom, pSkin, pSkinData, pOutPart);
     }
     else if (pSkin && pSkin->GetSkinPartition())
     {
         NiSkinPartition* pPart = pSkin->GetSkinPartition();
+        pOutPart = pPart;
         const NiSkinPartition::Partition* pParts = pPart->GetPartitions();
         bool bHasBuffData = false;
         if (pParts)
@@ -1336,22 +1703,10 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         }
     }
 
-    BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
     if (bUpdateTBN)
     {
         if (spPPClone)
-        {
-            bool bRelight = !pPP->kLights.IsEmpty() && pGeom->GetParent();
-            ShadowSceneNode* pSSN = bRelight ? BSShaderManager::GetShadowSceneNode(0) : 0;
-            if (pSSN)
-                pSSN->RemoveObject(pGeom->GetParent());
-            pGeom->DetachProperty(pPP);
-            pGeom->AttachProperty(spPPClone);
-            pGeom->UpdateProperties();
-            pPP = spPPClone;
-            if (pSSN)
-                pSSN->AddObject(pGeom->GetParent());
-        }
+            pPP = SeamSwapPP(pGeom, pPP, spPPClone);
         pTan = pPP->GetExtraDataPointers();
         if (!pTan || !pTan->pTangentExtraData || !pTan->pBinormalExtraData)
             bUpdateTBN = false;
@@ -1416,13 +1771,34 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         pData->SetConsistency(NiGeometryData::STATIC);
     pData->AddKeepFlags(NiGeometryData::KEEP_ALL);
     pData->MarkAsChanged(NiGeometryData::NORMAL_MASK);
+
+    // Cache only fully cloned outputs so cached entries never alias unwelded source pointers.
+    if (apPlan && apPlan->bCanCache && spDataCopy && (!pSkin || !pSkin->GetSkinPartition() || spPartCopy) &&
+        (!bUpdateTBN || pTan != apPlan->kKey.pDstTan))
+        SeamCachePut(apPlan->kKey, false, bUpdateTBN, pData, pOutPart, bUpdateTBN ? pTan : 0);
+    return true;
 }
-static void SeamFixTree(NiNode* p3D)
+
+static void SeamPrepareTierCache(int aiTier, const std::vector<NiTriBasedGeom*>& arDstGeoms,
+                                 const std::vector<NiTriBasedGeom*>& arSrcGeoms, std::vector<SeamCachePlan>& arPlans)
 {
-    if (!p3D)
+    arPlans.assign(arDstGeoms.size(), SeamCachePlan());
+    for (size_t i = 0; i < arDstGeoms.size(); i++)
+    {
+        if (SeamBuildCacheKey(aiTier, arDstGeoms[i], arSrcGeoms, arPlans[i].kKey))
+        {
+            arPlans[i].bCanCache = true;
+            arPlans[i].bHit = SeamCacheLookup(arPlans[i].kKey, arPlans[i].kHit);
+        }
+    }
+}
+
+static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFormID)
+{
+    if (!apRoot)
         return;
     std::vector<NiTriBasedGeom*> aRawGeoms[SEAM_TIER_COUNT];
-    SeamCollectGeoms(p3D, p3D, aRawGeoms, 0);
+    SeamCollectGeoms(apRoot, apRoot, aRawGeoms, 0);
 
     const bool bPairHeadUpper = !aRawGeoms[SEAM_HEAD].empty() && !aRawGeoms[SEAM_UPPER_BODY].empty();
     const bool bPairUpperArms = !aRawGeoms[SEAM_UPPER_BODY].empty() && !aRawGeoms[SEAM_ARMS].empty();
@@ -1434,37 +1810,66 @@ static void SeamFixTree(NiNode* p3D)
     if (!bPairHeadUpper && !bPairUpperArms && !bPairArmsHand && !bPairUpperHand && !bPairLowerFoot)
         return;
 
+    UInt32 uiGeomCount = 0;
+    const uint64_t uiPreHash = SeamComputeTreeHash(aRawGeoms, uiGeomCount);
+    const UInt32 uiStampSlot = SeamStampSlot(apRoot);
+    const SeamStampEntry& rStamp = s_akWeldStamps[uiStampSlot];
+    if (rStamp.pRef == apRef && rStamp.uiFormID == auiFormID && rStamp.pRoot == apRoot &&
+        rStamp.uiGeomCount == uiGeomCount && rStamp.uiHash == uiPreHash)
+        return;
+
+    std::vector<SeamCachePlan> aPlans[SEAM_TIER_COUNT];
+    if (bPairUpperArms)
+        SeamPrepareTierCache(SEAM_ARMS, aRawGeoms[SEAM_ARMS], aRawGeoms[SEAM_UPPER_BODY], aPlans[SEAM_ARMS]);
+    if (bPairArmsHand)
+        SeamPrepareTierCache(SEAM_HAND, aRawGeoms[SEAM_HAND], aRawGeoms[SEAM_ARMS], aPlans[SEAM_HAND]);
+    else if (bPairUpperHand)
+        SeamPrepareTierCache(SEAM_HAND, aRawGeoms[SEAM_HAND], aRawGeoms[SEAM_UPPER_BODY], aPlans[SEAM_HAND]);
+    if (bPairLowerFoot)
+        SeamPrepareTierCache(SEAM_FOOT, aRawGeoms[SEAM_FOOT], aRawGeoms[SEAM_LOWER_BODY], aPlans[SEAM_FOOT]);
+
+    const bool bMissUpperArms = bPairUpperArms && SeamHasCacheMiss(aPlans[SEAM_ARMS]);
+    const bool bMissArmsHand = bPairArmsHand && SeamHasCacheMiss(aPlans[SEAM_HAND]);
+    const bool bMissUpperHand = bPairUpperHand && SeamHasCacheMiss(aPlans[SEAM_HAND]);
+    const bool bMissLowerFoot = bPairLowerFoot && SeamHasCacheMiss(aPlans[SEAM_FOOT]);
+    // Keep UpperBody -> Arms active if Hand missed so Hand sees identical Arms normals.
+    const bool bRunUpperArms = bMissUpperArms || (bPairUpperArms && bMissArmsHand);
+
     const bool bNeedTier[SEAM_TIER_COUNT] = {bPairHeadUpper,
-                                             bPairHeadUpper || bPairUpperArms || bPairUpperHand,
-                                             bPairUpperArms || bPairArmsHand,
-                                             bPairArmsHand || bPairUpperHand,
-                                             bPairLowerFoot,
-                                             bPairLowerFoot};
+                                             bPairHeadUpper || bRunUpperArms || bMissUpperHand,
+                                             bRunUpperArms || bMissArmsHand,
+                                             bMissArmsHand || bMissUpperHand,
+                                             bMissLowerFoot,
+                                             bMissLowerFoot};
     SeamScratch kScratch;
     std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
+    std::vector<size_t> aPoseIdx[SEAM_TIER_COUNT];
     for (int t = 0; t < SEAM_TIER_COUNT; t++)
     {
         if (!bNeedTier[t])
             continue;
         aTiers[t].reserve(aRawGeoms[t].size());
+        aPoseIdx[t].assign(aRawGeoms[t].size(), (size_t)-1);
         for (size_t i = 0; i < aRawGeoms[t].size(); i++)
         {
             aTiers[t].push_back(SeamMeshPose());
-            if (!SeamBuildMeshPositions(aRawGeoms[t][i], p3D, aTiers[t].back(), kScratch))
+            if (!SeamBuildMeshPositions(aRawGeoms[t][i], apRoot, aTiers[t].back(), kScratch))
                 aTiers[t].pop_back();
+            else
+                aPoseIdx[t][i] = aTiers[t].size() - 1;
         }
     }
 
     // Mark per-pair overlap boxes first so bone normal matrices are built only for seam-vicinity vertices.
     if (bPairHeadUpper)
         SeamMarkOverlapBoxes(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
-    if (bPairUpperArms)
+    if (bRunUpperArms)
         SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
-    if (bPairArmsHand)
+    if (bMissArmsHand)
         SeamMarkOverlapBoxes(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
-    else if (bPairUpperHand)
+    else if (bMissUpperHand)
         SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
-    if (bPairLowerFoot)
+    if (bMissLowerFoot)
         SeamMarkOverlapBoxes(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
 
     for (int t = 0; t < SEAM_TIER_COUNT; t++)
@@ -1480,42 +1885,75 @@ static void SeamFixTree(NiNode* p3D)
     // read-only.
     if (bPairHeadUpper)
         SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f, kScratch);
-    if (bPairUpperArms)
+    if (bRunUpperArms)
         SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f, kScratch);
-    if (bPairArmsHand)
+    if (bMissArmsHand)
         SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f, kScratch);
-    else if (bPairUpperHand)
+    else if (bMissUpperHand)
         SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f, kScratch);
-    if (bPairLowerFoot)
+    if (bMissLowerFoot)
         SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f, kScratch);
 
+    bool bRtSynced = false;
+    bool bAllOk = true;
     static const int s_aiWriteTiers[] = {SEAM_UPPER_BODY, SEAM_ARMS, SEAM_HAND, SEAM_FOOT};
     for (size_t w = 0; w < sizeof(s_aiWriteTiers) / sizeof(s_aiWriteTiers[0]); w++)
     {
         int t = s_aiWriteTiers[w];
-        for (size_t i = 0; i < aTiers[t].size(); i++)
+        if (t == SEAM_UPPER_BODY)
         {
-            if (t == SEAM_UPPER_BODY && bPairHeadUpper)
-                SeamFeatherOneRing(aTiers[t][i], 0.5f, kScratch);
-            SeamCommitMeshPose(aTiers[t][i]);
+            for (size_t i = 0; i < aTiers[t].size(); i++)
+            {
+                if (bPairHeadUpper)
+                    SeamFeatherOneRing(aTiers[t][i], 0.5f, kScratch);
+                if (!SeamCommitMeshPose(aTiers[t][i], bRtSynced, 0))
+                    bAllOk = false;
+            }
+            continue;
         }
+        if (aPlans[t].empty())
+            continue;
+        for (size_t i = 0; i < aRawGeoms[t].size(); i++)
+        {
+            if (aPlans[t][i].bHit)
+            {
+                if (!SeamApplyCachedMesh(aRawGeoms[t][i], aPlans[t][i].kHit, bRtSynced))
+                    bAllOk = false;
+            }
+            else if (!aPoseIdx[t].empty() && aPoseIdx[t][i] != (size_t)-1)
+            {
+                if (!SeamCommitMeshPose(aTiers[t][aPoseIdx[t][i]], bRtSynced, &aPlans[t][i]))
+                    bAllOk = false;
+            }
+        }
+    }
+
+    if (bAllOk)
+    {
+        UInt32 uiPostCount = 0;
+        uint64_t uiPostHash = SeamComputeTreeHash(aRawGeoms, uiPostCount);
+        SeamStampEntry kEntry = {apRef, auiFormID, apRoot, uiPostCount, uiPostHash};
+        s_akWeldStamps[uiStampSlot] = kEntry;
     }
 }
 }  // namespace
 
 void SeamWeld::FixNPCNormals(TESObjectREFR* apRef)
 {
+    if (!apRef)
+        return;
+    const UInt32 uiFormID = apRef->GetFormID();
     if (apRef == pPlayer)
     {
         NiNode* p3D = (NiNode*)pPlayer->Get3D(false);
-        SeamFixTree(p3D);
+        SeamFixTree(p3D, apRef, uiFormID);
         // First-person uses a separate scene graph and skeleton (sp1stPerson3D); weld it independently.
         NiNode* p1st = (NiNode*)pPlayer->Get3D(true);
         if (p1st && p1st != p3D)
-            SeamFixTree(p1st);
+            SeamFixTree(p1st, apRef, uiFormID);
         return;
     }
-    SeamFixTree((NiNode*)apRef->Get3D());
+    SeamFixTree((NiNode*)apRef->Get3D(), apRef, uiFormID);
 }
 
 #endif
