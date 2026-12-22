@@ -2504,28 +2504,72 @@ static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, 
     return true;
 }
 
-static int SeamClassifyGeom(NiTriBasedGeom* apGeom)
+static int SeamTierFromName(const char* apcName, bool abAllowHeadParts)
 {
-    const char* pcName = apGeom ? apGeom->GetName() : 0;
-    if (!pcName || !pcName[0])
+    if (!apcName || !apcName[0])
+        return -1;
+    if (abAllowHeadParts)
+    {
+        if (!_strnicmp(apcName, "FaceGenFace", 11))
+            return SEAM_HEAD;
+        if (!_strnicmp(apcName, "FaceGenEars", 11))
+            return SEAM_EARS;
+        if (!_strnicmp(apcName, "UpperBody", 9))
+            return SEAM_UPPER_BODY;
+        if (!_strnicmp(apcName, "Arms", 4))
+            return SEAM_ARMS;
+        if (!_strnicmp(apcName, "Hand", 4))
+            return SEAM_HAND;
+        if (!_strnicmp(apcName, "LowerBody", 9))
+            return SEAM_LOWER_BODY;
+        if (!_strnicmp(apcName, "Foot", 4))
+            return SEAM_FOOT;
+        return -1;
+    }
+    // BipedAnim container nodes are formatted as "<Slot> <EditorID> (<FormID>)".
+    static const struct
+    {
+        const char* pcPrefix;
+        size_t uiLen;
+        int iTier;
+    } kContainerSlots[] = {
+        { "UpperBody", 9, SEAM_UPPER_BODY },
+        { "Arms", 4, SEAM_ARMS },
+        { "Hand", 4, SEAM_HAND },
+        { "LowerBody", 9, SEAM_LOWER_BODY },
+        { "Foot", 4, SEAM_FOOT },
+    };
+    for (size_t i = 0; i < sizeof(kContainerSlots) / sizeof(kContainerSlots[0]); i++)
+    {
+        size_t uiLen = kContainerSlots[i].uiLen;
+        if (!_strnicmp(apcName, kContainerSlots[i].pcPrefix, uiLen)
+            && (apcName[uiLen] == '\0' || apcName[uiLen] == ' '))
+            return kContainerSlots[i].iTier;
+    }
+    return -1;
+}
+
+static int SeamClassifyGeom(NiTriBasedGeom* apGeom, const NiAVObject* apRoot)
+{
+    if (!apGeom)
         return -1;
     NiMaterialProperty* pMat = NiDynamicCast(NiMaterialProperty, apGeom->GetProperty(NiProperty::MATERIAL));
     if (!pMat || !pMat->GetName() || _stricmp(pMat->GetName(), "skin"))
         return -1;
-    if (!_strnicmp(pcName, "FaceGenFace", 11))
-        return SEAM_HEAD;
-    if (!_strnicmp(pcName, "FaceGenEars", 11))
-        return SEAM_EARS;
-    if (!_strnicmp(pcName, "UpperBody", 9))
-        return SEAM_UPPER_BODY;
-    if (!_strnicmp(pcName, "Arms", 4))
-        return SEAM_ARMS;
-    if (!_strnicmp(pcName, "Hand", 4))
-        return SEAM_HAND;
-    if (!_strnicmp(pcName, "LowerBody", 9))
-        return SEAM_LOWER_BODY;
-    if (!_strnicmp(pcName, "Foot", 4))
-        return SEAM_FOOT;
+    int iTier = SeamTierFromName(apGeom->GetName(), true);
+    if (iTier >= 0)
+        return iTier;
+    // Fallback to ancestor biped slot node for custom bodies or exposed-skin armor sub-meshes.
+    const NiAVObject* pCur = apGeom->GetParent();
+    int iDepth = 0;
+    while (pCur && pCur != apRoot && iDepth < 64)
+    {
+        iTier = SeamTierFromName(pCur->GetName(), false);
+        if (iTier >= 0)
+            return iTier;
+        pCur = pCur->GetParent();
+        ++iDepth;
+    }
     return -1;
 }
 
@@ -2536,7 +2580,7 @@ static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<
     NiTriBasedGeom* pGeom = apObj->IsTriBasedGeom();
     if (pGeom)
     {
-        int iTier = SeamClassifyGeom(pGeom);
+        int iTier = SeamClassifyGeom(pGeom, apRoot);
         if (iTier >= 0 && iTier < SEAM_TIER_COUNT)
         {
             SeamMeshPose kPose;
@@ -2560,44 +2604,135 @@ static bool SeamBoxesOverlap(const SeamMeshPose& arA, const SeamMeshPose& arB, f
         && arA.kMax.z + afTol >= arB.kMin.z && arA.kMin.z - afTol <= arB.kMax.z;
 }
 
+struct SeamGridEntry
+{
+    int ix;
+    int iy;
+    int iz;
+    int iMesh;
+    UInt32 uiVert;
+    int iNext;
+};
+
+static inline bool SeamGridCoord(float afVal, float afInvCell, int& arCoord)
+{
+    float fScaled = afVal * afInvCell;
+    if (!(fabsf(fScaled) <= 1e7f))
+        return false;
+    arCoord = (int)floorf(fScaled);
+    return true;
+}
+
+static inline UInt32 SeamHashCell(int ix, int iy, int iz)
+{
+    return ((UInt32)ix * 73856093u) ^ ((UInt32)iy * 19349663u) ^ ((UInt32)iz * 83492791u);
+}
+
 static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
 {
-    if (arSrcTier.empty() || arDstTier.empty())
+    if (arSrcTier.empty() || arDstTier.empty() || afTol <= 0.0f)
         return;
     const float fTolSqr = afTol * afTol;
     const float fCoincSqr = 1e-8f;
+    // Extra margin so coincident UV-split twins just outside afTol of rDst's AABB are still indexed.
+    const float fInsertMargin = afTol + 1e-3f;
+    const float fInvCell = 1.0f / afTol;
+
+    std::vector<int> vOverlapSrc;
+    std::vector<SeamGridEntry> vEntries;
+    std::vector<int> vHeads;
 
     for (size_t d = 0; d < arDstTier.size(); d++)
     {
         SeamMeshPose& rDst = arDstTier[d];
+        vOverlapSrc.clear();
+        for (size_t s = 0; s < arSrcTier.size(); s++)
+        {
+            if (SeamBoxesOverlap(arSrcTier[s], rDst, fInsertMargin))
+                vOverlapSrc.push_back((int)s);
+        }
+        if (vOverlapSrc.empty())
+            continue;
+
+        const NiPoint3 kBoxMin(rDst.kMin.x - fInsertMargin, rDst.kMin.y - fInsertMargin, rDst.kMin.z - fInsertMargin);
+        const NiPoint3 kBoxMax(rDst.kMax.x + fInsertMargin, rDst.kMax.y + fInsertMargin, rDst.kMax.z + fInsertMargin);
+
+        vEntries.clear();
+        for (size_t idx = 0; idx < vOverlapSrc.size(); idx++)
+        {
+            int iSrcMesh = vOverlapSrc[idx];
+            const SeamMeshPose& rSrc = arSrcTier[iSrcMesh];
+            const UInt32 uiSrcVerts = (UInt32)rSrc.vPos.size();
+            for (UInt32 v = 0; v < uiSrcVerts; v++)
+            {
+                const NiPoint3& kSP = rSrc.vPos[v];
+                if (kSP.x < kBoxMin.x || kSP.x > kBoxMax.x
+                    || kSP.y < kBoxMin.y || kSP.y > kBoxMax.y
+                    || kSP.z < kBoxMin.z || kSP.z > kBoxMax.z)
+                    continue;
+                int ix, iy, iz;
+                if (!SeamGridCoord(kSP.x, fInvCell, ix)
+                    || !SeamGridCoord(kSP.y, fInvCell, iy)
+                    || !SeamGridCoord(kSP.z, fInvCell, iz))
+                    continue;
+                SeamGridEntry kEntry = { ix, iy, iz, iSrcMesh, v, -1 };
+                vEntries.push_back(kEntry);
+            }
+        }
+        if (vEntries.empty())
+            continue;
+
+        size_t uiBuckets = 64;
+        size_t uiMinBuckets = vEntries.size() * 2;
+        while (uiBuckets < uiMinBuckets && uiBuckets < (size_t)(1u << 20))
+            uiBuckets <<= 1;
+        const UInt32 uiMask = (UInt32)(uiBuckets - 1);
+        vHeads.assign(uiBuckets, -1);
+        for (size_t e = 0; e < vEntries.size(); e++)
+        {
+            UInt32 uiH = SeamHashCell(vEntries[e].ix, vEntries[e].iy, vEntries[e].iz) & uiMask;
+            vEntries[e].iNext = vHeads[uiH];
+            vHeads[uiH] = (int)e;
+        }
+
         const UInt32 uiDstVerts = (UInt32)rDst.vPos.size();
         for (UInt32 u = 0; u < uiDstVerts; u++)
         {
             if (rDst.vWelded[u])
                 continue;
             const NiPoint3& kP = rDst.vPos[u];
+            int cx, cy, cz;
+            if (!SeamGridCoord(kP.x, fInvCell, cx)
+                || !SeamGridCoord(kP.y, fInvCell, cy)
+                || !SeamGridCoord(kP.z, fInvCell, cz))
+                continue;
+
             float fBestSqr = fTolSqr;
             int iBestMesh = -1;
             UInt32 uiBestVert = 0;
 
-            for (size_t s = 0; s < arSrcTier.size(); s++)
+            for (int dz = -1; dz <= 1; dz++)
             {
-                const SeamMeshPose& rSrc = arSrcTier[s];
-                if (!SeamBoxesOverlap(rSrc, rDst, afTol))
-                    continue;
-                if (kP.x < rSrc.kMin.x - afTol || kP.x > rSrc.kMax.x + afTol
-                    || kP.y < rSrc.kMin.y - afTol || kP.y > rSrc.kMax.y + afTol
-                    || kP.z < rSrc.kMin.z - afTol || kP.z > rSrc.kMax.z + afTol)
-                    continue;
-                const UInt32 uiSrcVerts = (UInt32)rSrc.vPos.size();
-                for (UInt32 v = 0; v < uiSrcVerts; v++)
+                for (int dy = -1; dy <= 1; dy++)
                 {
-                    float fDistSqr = (kP - rSrc.vPos[v]).SqrLength();
-                    if (fDistSqr < fBestSqr)
+                    for (int dx = -1; dx <= 1; dx++)
                     {
-                        fBestSqr = fDistSqr;
-                        iBestMesh = (int)s;
-                        uiBestVert = v;
+                        int nx = cx + dx;
+                        int ny = cy + dy;
+                        int nz = cz + dz;
+                        for (int e = vHeads[SeamHashCell(nx, ny, nz) & uiMask]; e >= 0; e = vEntries[e].iNext)
+                        {
+                            const SeamGridEntry& rE = vEntries[e];
+                            if (rE.ix != nx || rE.iy != ny || rE.iz != nz)
+                                continue;
+                            float fDistSqr = (kP - arSrcTier[rE.iMesh].vPos[rE.uiVert]).SqrLength();
+                            if (fDistSqr < fBestSqr)
+                            {
+                                fBestSqr = fDistSqr;
+                                iBestMesh = rE.iMesh;
+                                uiBestVert = rE.uiVert;
+                            }
+                        }
                     }
                 }
             }
@@ -2609,11 +2744,32 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
             const SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
             const NiPoint3& kRefPos = rBestSrc.vPos[uiBestVert];
             NiPoint3 kSrcNorm = rBestSrc.vNorm[uiBestVert];
-            const UInt32 uiSrcVerts = (UInt32)rBestSrc.vPos.size();
-            for (UInt32 v = 0; v < uiSrcVerts; v++)
+            int rx, ry, rz;
+            if (SeamGridCoord(kRefPos.x, fInvCell, rx)
+                && SeamGridCoord(kRefPos.y, fInvCell, ry)
+                && SeamGridCoord(kRefPos.z, fInvCell, rz))
             {
-                if (v != uiBestVert && (rBestSrc.vPos[v] - kRefPos).SqrLength() <= fCoincSqr)
-                    kSrcNorm += rBestSrc.vNorm[v];
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int nx = rx + dx;
+                            int ny = ry + dy;
+                            int nz = rz + dz;
+                            for (int e = vHeads[SeamHashCell(nx, ny, nz) & uiMask]; e >= 0; e = vEntries[e].iNext)
+                            {
+                                const SeamGridEntry& rE = vEntries[e];
+                                if (rE.iMesh != iBestMesh || rE.uiVert == uiBestVert
+                                    || rE.ix != nx || rE.iy != ny || rE.iz != nz)
+                                    continue;
+                                if ((rBestSrc.vPos[rE.uiVert] - kRefPos).SqrLength() <= fCoincSqr)
+                                    kSrcNorm += rBestSrc.vNorm[rE.uiVert];
+                            }
+                        }
+                    }
+                }
             }
             if (kSrcNorm.Unitize() == 0.0f)
                 continue;
@@ -2646,38 +2802,36 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
     const UInt32 uiVerts = pData->GetVertexCount();
 
     // Shared body/armor meshes share NiGeometryData, NiSkinPartition, and TangentSpaceData across actors.
-    // Copy-on-write only when at least one normal actually changes.
+    // Prepare all copy-on-write clones before mutating pGeom so any failed clone leaves it untouched.
+    NiPointer<NiObject> spDataCopy;
+    NiGeometryData* pTargetData = pData;
     if (pData->GetRefCount() > 1)
     {
-        NiPointer<NiObject> spDataCopy = pData->CreateDeepCopy();
+        spDataCopy = pData->CreateDeepCopy();
         if (!spDataCopy)
             return;
-        NiGeometryData* pNewData = (NiGeometryData*)(NiObject*)spDataCopy;
-        pGeom->SetModelData(pNewData);
-        pData = pNewData;
+        pTargetData = (NiGeometryData*)(NiObject*)spDataCopy;
+        if (!pTargetData->GetNormals())
+            return;
     }
 
     NiSkinInstance* pSkin = pGeom->GetSkinInstance();
-    if (pSkin && pSkin->GetSkinPartition() && (pSkin->GetRefCount() > 1 || pSkin->GetSkinPartition()->GetRefCount() > 1))
+    NiSkinData* pSkinData = 0;
+    NiPointer<NiObject> spPartCopy;
+    bool bCloneSkin = pSkin && pSkin->GetSkinPartition()
+        && (pSkin->GetRefCount() > 1 || pSkin->GetSkinPartition()->GetRefCount() > 1);
+    if (bCloneSkin)
     {
-        NiSkinData* pSkinData = pSkin->GetSkinData();
+        pSkinData = pSkin->GetSkinData();
         if (pSkinData)
         {
-            UInt32 uiBones = pSkinData->GetBoneCount();
-            NiAVObject** ppBones = uiBones ? new NiAVObject*[uiBones] : 0;
-            if (uiBones)
-                memcpy(ppBones, pSkin->GetBones(), uiBones * sizeof(NiAVObject*));
-            NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
-            NiPointer<NiObject> spPartCopy = pSkin->GetSkinPartition()->CreateDeepCopy();
-            if (spPartCopy)
-                spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
-            pGeom->SetSkinInstance(spNewSkin);
+            spPartCopy = pSkin->GetSkinPartition()->CreateDeepCopy();
+            if (!spPartCopy)
+                return;
         }
+        else
+            bCloneSkin = false;
     }
-
-    NiPoint3* pNorms = pData->GetNormals();
-    if (!pNorms)
-        return;
 
     BSShaderProperty* pShade = (BSShaderProperty*)pGeom->GetProperty(NiProperty::SHADE);
     BSShaderPPLightingProperty* pPP = (pShade && (SInt32)pShade->GetShaderPropertyType() >= 5
@@ -2687,27 +2841,44 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         && pPP->GetExtraDataPointers()->pTangentExtraData
         && pPP->GetExtraDataPointers()->pBinormalExtraData;
 
+    NiPointer<BSShaderPPLightingProperty> spPPClone;
+    if (bUpdateTBN && pPP->GetRefCount() > 1)
+    {
+        NiCloningProcess kProc;
+        spPPClone = (BSShaderPPLightingProperty*)pPP->Clone(kProc);
+        if (!spPPClone)
+            return;
+    }
+
+    if (spDataCopy)
+    {
+        pGeom->SetModelData(pTargetData);
+        pData = pTargetData;
+    }
+    if (bCloneSkin)
+    {
+        UInt32 uiBones = pSkinData->GetBoneCount();
+        NiAVObject** ppBones = uiBones ? new NiAVObject*[uiBones] : 0;
+        if (uiBones)
+            memcpy(ppBones, pSkin->GetBones(), uiBones * sizeof(NiAVObject*));
+        NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
+        spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
+        pGeom->SetSkinInstance(spNewSkin);
+    }
     BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
     if (bUpdateTBN)
     {
-        if (pPP->GetRefCount() > 1)
+        if (spPPClone)
         {
-            NiCloningProcess kProc;
-            BSShaderPPLightingProperty* pClone = (BSShaderPPLightingProperty*)pPP->Clone(kProc);
-            if (pClone)
-            {
-                pGeom->DetachProperty(pPP);
-                pGeom->AttachProperty(pClone);
-                pGeom->UpdateProperties();
-                pPP = pClone;
-            }
-            else
-            {
-                return;
-            }
+            pGeom->DetachProperty(pPP);
+            pGeom->AttachProperty(spPPClone);
+            pGeom->UpdateProperties();
+            pPP = spPPClone;
         }
         pTan = pPP->GetExtraDataPointers();
-        if (pTan->GetRefCount() > 1)
+        if (!pTan || !pTan->pTangentExtraData || !pTan->pBinormalExtraData)
+            bUpdateTBN = false;
+        else if (pTan->GetRefCount() > 1)
         {
             BSShaderPPLightingProperty::TangentSpaceData* pNewTan = new BSShaderPPLightingProperty::TangentSpaceData(true);
             pNewTan->pTangentExtraData = new NiPoint3[uiVerts];
@@ -2719,6 +2890,7 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         }
     }
 
+    NiPoint3* pNorms = pData->GetNormals();
     for (UInt32 u = 0; u < uiVerts; u++)
     {
         if (!arPose.vDirty[u])

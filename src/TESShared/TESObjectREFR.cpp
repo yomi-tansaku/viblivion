@@ -6583,6 +6583,9 @@ void TESObjectREFR::InitAnimation()
             return;
         }
         ReplaceModel();
+#ifdef VIBLIVION
+        ((TESNPC*)pBase)->FixNPCNormals((Actor*)this);
+#endif
         BSSimpleList<const char*>* pfileList;
         char path[260];
         if (GetHealth() > 0.0f)
