@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "BSShader/BSShaderManager.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiAlphaProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiColor.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
@@ -190,14 +191,24 @@ namespace
 
         TESFile* pOwningFile = apRef->GetFile(-1);
         if (!pOwningFile)
+        {
+            fprintf(stderr, "[Skybox] Ref 0x%08X has no owning plugin file\n",
+                static_cast<unsigned int>(apRef->GetFormID()));
             return false;
+        }
 
         TESFile* pFile = pOwningFile->GetThreadSafeFile();
         if (!pFile)
+        {
+            fprintf(stderr, "[Skybox] GetThreadSafeFile failed for '%s'\n", pOwningFile->GetFilename());
             return false;
+        }
 
         if (!pFile->OpenTES(NiFile::READ_ONLY, false))
+        {
+            fprintf(stderr, "[Skybox] OpenTES failed for '%s'\n", pOwningFile->GetFilename());
             return false;
+        }
 
         bool bFound = false;
         if (pFile->FindForm(apRef))
@@ -221,6 +232,16 @@ namespace
                     break;
                 }
             }
+            if (!bFound)
+            {
+                fprintf(stderr, "[Skybox] EDID subrecord not found in '%s' for ref 0x%08X\n",
+                    pOwningFile->GetFilename(), static_cast<unsigned int>(apRef->GetFormID()));
+            }
+        }
+        else
+        {
+            fprintf(stderr, "[Skybox] FindForm failed in '%s' for ref 0x%08X\n",
+                pOwningFile->GetFilename(), static_cast<unsigned int>(apRef->GetFormID()));
         }
 
         pFile->CloseTES();
@@ -361,6 +382,8 @@ namespace
         if (uiLoadedFaces == 0)
             return 0;
 
+        fprintf(stderr, "[Skybox] Loaded %u/6 faces from 'Textures\\Skyboxes\\%s\\'\n",
+            static_cast<unsigned int>(uiLoadedFaces), apName);
         return spRoot;
     }
 
@@ -427,7 +450,15 @@ namespace Skybox
 
         TESForm* pMarkerForm = TESForm::GetFormByEditorID("SkyboxMarker");
         if (!pMarkerForm)
+        {
+            static bool s_bLoggedMissingBase = false;
+            if (!s_bLoggedMissingBase)
+            {
+                fprintf(stderr, "[Skybox] Base form 'SkyboxMarker' not found (is your plugin active?)\n");
+                s_bLoggedMissingBase = true;
+            }
             return;
+        }
 
         BSSimpleList<TESObjectREFR*>* pRefList = apInteriorCell->GetRefList();
         if (!pRefList)
@@ -448,9 +479,12 @@ namespace Skybox
 
             if (ReadRefEditorID(pRef, acEditorID, sizeof(acEditorID)))
             {
+                fprintf(stderr, "[Skybox] Found SkyboxMarker ref 0x%08X -> EDID='%s'\n",
+                    static_cast<unsigned int>(pRef->GetFormID()), acEditorID);
                 spNode = TryBuildSkyboxForEditorID(acEditorID);
                 if (spNode)
                     break;
+                fprintf(stderr, "[Skybox] No matching textures found for EDID='%s'\n", acEditorID);
             }
         }
 
@@ -458,6 +492,13 @@ namespace Skybox
             return;
 
         apSkyRoot->AttachChild(spNode, false);
+        spNode->UpdateProperties();
+        bool bPrepared = BSShaderManager::PrepareObject(
+            spNode,
+            BSShaderManager::BSSM_SHADER_SKY,
+            false,
+            true);
+        fprintf(stderr, "[Skybox] PrepareObject(BSSM_SHADER_SKY) returned %d\n", bPrepared ? 1 : 0);
         spNode->UpdateProperties();
         spNode->UpdateEffects();
         spNode->Update(0.0f, true);
