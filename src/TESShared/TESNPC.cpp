@@ -2901,6 +2901,82 @@ static bool SeamCollectKeptTris(const NiGeometryData* apData, UInt32 auiVerts, c
     return true;
 }
 
+// Canonicalizes coincident bind-space corners in arScratch.vKeptTris into arScratch.vCanon and builds
+// deduplicated canonical triangle edges in arScratch.vEdges / arScratch.vEdgeHeads.
+// Returns the number of unique canonical vertices.
+static UInt32 SeamCanonicalizeAndBuildEdges(const NiPoint3* apBindVerts, SeamScratch& arScratch)
+{
+    const float fInvCell = 1000.0f;
+    const float fCoincSqr = 1e-8f;
+    const std::vector<UInt32>& vKeptTris = arScratch.vKeptTris;
+    std::vector<int>& vCanon = arScratch.vCanon;
+    std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
+    std::vector<int>& vHeads = arScratch.vHeads;
+    std::vector<int>& vHits = arScratch.vHits;
+
+    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() / 2);
+    const UInt32 uiMask = (UInt32)(uiBuckets - 1);
+    vEntries.clear();
+    vHeads.assign(uiBuckets, -1);
+
+    UInt32 uiNextCanon = 0;
+    for (size_t i = 0; i < vKeptTris.size(); i++)
+    {
+        UInt32 v = vKeptTris[i];
+        if (vCanon[v] >= 0)
+            continue;
+        const NiPoint3& kBP = apBindVerts[v];
+        int ix, iy, iz;
+        if (!SeamGridCoord(kBP.x, fInvCell, ix)
+            || !SeamGridCoord(kBP.y, fInvCell, iy)
+            || !SeamGridCoord(kBP.z, fInvCell, iz))
+        {
+            vCanon[v] = (int)(uiNextCanon++);
+            continue;
+        }
+        int iFound = -1;
+        SeamGatherCellHits(vEntries, vHeads, uiMask, kBP, fInvCell, vHits);
+        for (size_t h = 0; h < vHits.size(); h++)
+        {
+            const SeamGridEntry& rE = vEntries[vHits[h]];
+            if ((apBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
+            {
+                iFound = rE.iMesh;
+                break;
+            }
+        }
+        if (iFound < 0)
+        {
+            iFound = (int)(uiNextCanon++);
+            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiMask;
+            SeamGridEntry kE = { ix, iy, iz, iFound, v, vHeads[uiH] };
+            vHeads[uiH] = (int)vEntries.size();
+            vEntries.push_back(kE);
+        }
+        vCanon[v] = iFound;
+    }
+
+    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size());
+    const UInt32 uiEdgeMask = (UInt32)(uiEdgeBuckets - 1);
+    std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
+    std::vector<int>& vEdgeHeads = arScratch.vEdgeHeads;
+    vEdges.clear();
+    vEdgeHeads.assign(uiEdgeBuckets, -1);
+    for (size_t i = 0; i < vKeptTris.size(); i += 3)
+    {
+        UInt32 c0 = (UInt32)vCanon[vKeptTris[i]];
+        UInt32 c1 = (UInt32)vCanon[vKeptTris[i + 1]];
+        UInt32 c2 = (UInt32)vCanon[vKeptTris[i + 2]];
+        if (c0 == c1 || c1 == c2 || c0 == c2)
+            continue;
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c0, c1);
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c1, c2);
+        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c2, c0);
+    }
+
+    return uiNextCanon;
+}
+
 static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
 {
     arPose.bHasBoundary = false;
@@ -2942,70 +3018,8 @@ static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
         return;
 
     // Canonicalize coincident bind-space vertices so internal UV seams count as 2-face edges, not open rims.
-    const float fInvCell = 1000.0f;
-    const float fCoincSqr = 1e-8f;
-    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() / 2);
-    const UInt32 uiMask = (UInt32)(uiBuckets - 1);
-    std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
-    std::vector<int>& vHeads = arScratch.vHeads;
-    std::vector<int>& vHits = arScratch.vHits;
-    vEntries.clear();
-    vHeads.assign(uiBuckets, -1);
-
-    UInt32 uiNextCanon = 0;
-    for (size_t i = 0; i < vKeptTris.size(); i++)
-    {
-        UInt32 v = vKeptTris[i];
-        if (vCanon[v] >= 0)
-            continue;
-        const NiPoint3& kBP = pBindVerts[v];
-        int ix, iy, iz;
-        if (!SeamGridCoord(kBP.x, fInvCell, ix)
-            || !SeamGridCoord(kBP.y, fInvCell, iy)
-            || !SeamGridCoord(kBP.z, fInvCell, iz))
-        {
-            vCanon[v] = (int)(uiNextCanon++);
-            continue;
-        }
-        int iFound = -1;
-        SeamGatherCellHits(vEntries, vHeads, uiMask, kBP, fInvCell, vHits);
-        for (size_t h = 0; h < vHits.size(); h++)
-        {
-            const SeamGridEntry& rE = vEntries[vHits[h]];
-            if ((pBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
-            {
-                iFound = rE.iMesh;
-                break;
-            }
-        }
-        if (iFound < 0)
-        {
-            iFound = (int)(uiNextCanon++);
-            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiMask;
-            SeamGridEntry kE = { ix, iy, iz, iFound, v, vHeads[uiH] };
-            vHeads[uiH] = (int)vEntries.size();
-            vEntries.push_back(kE);
-        }
-        vCanon[v] = iFound;
-    }
-
-    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size());
-    const UInt32 uiEdgeMask = (UInt32)(uiEdgeBuckets - 1);
-    std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
-    std::vector<int>& vEdgeHeads = arScratch.vEdgeHeads;
-    vEdges.clear();
-    vEdgeHeads.assign(uiEdgeBuckets, -1);
-    for (size_t i = 0; i < vKeptTris.size(); i += 3)
-    {
-        UInt32 c0 = (UInt32)vCanon[vKeptTris[i]];
-        UInt32 c1 = (UInt32)vCanon[vKeptTris[i + 1]];
-        UInt32 c2 = (UInt32)vCanon[vKeptTris[i + 2]];
-        if (c0 == c1 || c1 == c2 || c0 == c2)
-            continue;
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c0, c1);
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c1, c2);
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c2, c0);
-    }
+    const UInt32 uiNextCanon = SeamCanonicalizeAndBuildEdges(pBindVerts, arScratch);
+    const std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
 
     std::vector<UInt8>& vCanonBnd = arScratch.vCanonBnd;
     vCanonBnd.assign(uiNextCanon, 0);
@@ -3115,10 +3129,7 @@ static void SeamPropagateTier(std::vector<SeamMeshPose>& arSrcTier, std::vector<
         if (!bHasQueryBox || vEntries.empty())
             continue;
 
-        size_t uiBuckets = 64;
-        size_t uiMinBuckets = vEntries.size() * 2;
-        while (uiBuckets < uiMinBuckets && uiBuckets < (size_t)(1u << 20))
-            uiBuckets <<= 1;
+        const size_t uiBuckets = SeamNextPow2(vEntries.size() * 2);
         const UInt32 uiMask = (UInt32)(uiBuckets - 1);
         vHeads.assign(uiBuckets, -1);
         for (size_t e = 0; e < vEntries.size(); e++)
@@ -3320,47 +3331,7 @@ static void SeamFeatherOneRing(SeamMeshPose& arPose, float afBlend, SeamScratch&
         if (vCanon[vKeptTris[i]] == -2)
             vWasRim[i] = 1;
 
-    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() / 2);
-    const UInt32 uiMask = (UInt32)(uiBuckets - 1);
-    vEntries.clear();
-    vHeads.assign(uiBuckets, -1);
-
-    UInt32 uiNextCanon = 0;
-    for (size_t i = 0; i < vKeptTris.size(); i++)
-    {
-        UInt32 v = vKeptTris[i];
-        if (vCanon[v] >= 0)
-            continue;
-        const NiPoint3& kBP = pBindVerts[v];
-        int ix, iy, iz;
-        if (!SeamGridCoord(kBP.x, fInvCell, ix)
-            || !SeamGridCoord(kBP.y, fInvCell, iy)
-            || !SeamGridCoord(kBP.z, fInvCell, iz))
-        {
-            vCanon[v] = (int)(uiNextCanon++);
-            continue;
-        }
-        int iFound = -1;
-        SeamGatherCellHits(vEntries, vHeads, uiMask, kBP, fInvCell, vHits);
-        for (size_t h = 0; h < vHits.size(); h++)
-        {
-            const SeamGridEntry& rE = vEntries[vHits[h]];
-            if ((pBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
-            {
-                iFound = rE.iMesh;
-                break;
-            }
-        }
-        if (iFound < 0)
-        {
-            iFound = (int)(uiNextCanon++);
-            UInt32 uiH = SeamHashCell(ix, iy, iz) & uiMask;
-            SeamGridEntry kE = { ix, iy, iz, iFound, v, vHeads[uiH] };
-            vHeads[uiH] = (int)vEntries.size();
-            vEntries.push_back(kE);
-        }
-        vCanon[v] = iFound;
-    }
+    const UInt32 uiNextCanon = SeamCanonicalizeAndBuildEdges(pBindVerts, arScratch);
 
     std::vector<UInt8>& vCanonRim = arScratch.vCanonBnd;
     vCanonRim.assign(uiNextCanon, 0);
@@ -3388,23 +3359,7 @@ static void SeamFeatherOneRing(SeamMeshPose& arPose, float afBlend, SeamScratch&
         if (vCanonRim[c] && vCanonCnt[c] > 1)
             vCanonSum[c] *= (1.0f / (float)vCanonCnt[c]);
 
-    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size());
-    const UInt32 uiEdgeMask = (UInt32)(uiEdgeBuckets - 1);
-    std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
-    std::vector<int>& vEdgeHeads = arScratch.vEdgeHeads;
-    vEdges.clear();
-    vEdgeHeads.assign(uiEdgeBuckets, -1);
-    for (size_t i = 0; i < vKeptTris.size(); i += 3)
-    {
-        UInt32 c0 = (UInt32)vCanon[vKeptTris[i]];
-        UInt32 c1 = (UInt32)vCanon[vKeptTris[i + 1]];
-        UInt32 c2 = (UInt32)vCanon[vKeptTris[i + 2]];
-        if (c0 == c1 || c1 == c2 || c0 == c2)
-            continue;
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c0, c1);
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c1, c2);
-        SeamAddEdge(vEdges, vEdgeHeads, uiEdgeMask, c2, c0);
-    }
+    const std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
 
     for (size_t e = 0; e < vEdges.size(); e++)
     {
