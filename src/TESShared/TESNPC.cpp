@@ -1953,6 +1953,9 @@ void TESNPC::AttachHead(TESObjectREFR* apRef, BipedAnim* apBipedAnim, BSFaceGenN
         pnodeBase->Update(0.0f, false);
     }
     FixDisplayedHeadParts(apRef, 0);
+#ifdef VIBLIVION
+    FixNPCNormals(apRef);
+#endif
 }
 
 // One saved face: the race face data and the NPC face data.
@@ -2269,12 +2272,509 @@ bool TESNPC::HasHeadModels()
 
 bool FixNormals(NiGeometry* apSource, NiGeometry* apDest, float afTolerance, bool abDisplayMatches, bool abExtrudeMatches);
 
+#ifdef VIBLIVION
+namespace
+{
+enum SeamTier
+{
+    SEAM_HEAD = 0,
+    SEAM_EARS,
+    SEAM_UPPER_BODY,
+    SEAM_ARMS,
+    SEAM_HAND,
+    SEAM_LOWER_BODY,
+    SEAM_FOOT,
+    SEAM_TIER_COUNT
+};
+
+struct SeamMat3
+{
+    float e[3][3];
+};
+
+static void SeamMat3Zero(SeamMat3& arM)
+{
+    memset(arM.e, 0, sizeof(arM.e));
+}
+
+static SeamMat3 SeamMat3FromNi(const NiMatrix3& arSrc, float afScale)
+{
+    SeamMat3 kOut;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            kOut.e[r][c] = arSrc.GetEntry(r, c) * afScale;
+    return kOut;
+}
+
+static void SeamMat3AddScaled(SeamMat3& arAcc, const NiMatrix3& arSrc, float afWeight)
+{
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            arAcc.e[r][c] += arSrc.GetEntry(r, c) * afWeight;
+}
+
+static NiPoint3 SeamMat3MulVec(const SeamMat3& arM, const NiPoint3& arV)
+{
+    return NiPoint3(
+        arM.e[0][0] * arV.x + arM.e[0][1] * arV.y + arM.e[0][2] * arV.z,
+        arM.e[1][0] * arV.x + arM.e[1][1] * arV.y + arM.e[1][2] * arV.z,
+        arM.e[2][0] * arV.x + arM.e[2][1] * arV.y + arM.e[2][2] * arV.z);
+}
+
+static NiPoint3 SeamMat3MulVecTranspose(const SeamMat3& arM, const NiPoint3& arV)
+{
+    return NiPoint3(
+        arM.e[0][0] * arV.x + arM.e[1][0] * arV.y + arM.e[2][0] * arV.z,
+        arM.e[0][1] * arV.x + arM.e[1][1] * arV.y + arM.e[2][1] * arV.z,
+        arM.e[0][2] * arV.x + arM.e[1][2] * arV.y + arM.e[2][2] * arV.z);
+}
+
+static bool SeamMat3InverseTranspose(const SeamMat3& arM, SeamMat3& arOut)
+{
+    const float (*m)[3] = arM.e;
+    float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    float c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    float c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    float det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if (fabsf(det) < 1e-12f)
+        return false;
+    float invDet = 1.0f / det;
+    arOut.e[0][0] = c00 * invDet;
+    arOut.e[0][1] = c01 * invDet;
+    arOut.e[0][2] = c02 * invDet;
+    arOut.e[1][0] = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) * invDet;
+    arOut.e[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * invDet;
+    arOut.e[1][2] = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) * invDet;
+    arOut.e[2][0] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * invDet;
+    arOut.e[2][1] = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) * invDet;
+    arOut.e[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * invDet;
+    return true;
+}
+
+static NiPoint3 SeamRotateMinimalArc(const NiPoint3& arFrom, const NiPoint3& arTo, const NiPoint3& arVec)
+{
+    float fDot = arFrom.Dot(arTo);
+    if (fDot >= 0.99999f)
+        return arVec;
+    if (fDot <= -0.99999f)
+    {
+        NiPoint3 kAxis = (fabsf(arFrom.x) < 0.9f ? NiPoint3::UNIT_X : NiPoint3::UNIT_Y).Cross(arFrom);
+        if (kAxis.Unitize() == 0.0f)
+            return arVec;
+        return kAxis * (2.0f * kAxis.Dot(arVec)) - arVec;
+    }
+    NiPoint3 kC = arFrom.Cross(arTo);
+    float fS = 1.0f + fDot;
+    float fInv = 1.0f / sqrtf(fS * fS + kC.SqrLength());
+    float qw = fS * fInv;
+    NiPoint3 qv(kC.x * fInv, kC.y * fInv, kC.z * fInv);
+    NiPoint3 t = qv.Cross(arVec) * 2.0f;
+    return arVec + t * qw + qv.Cross(t);
+}
+
+static NiTransform SeamGetTransformToRoot(const NiAVObject* apObj, const NiAVObject* apRoot)
+{
+    NiTransform kOut;
+    kOut.MakeIdentity();
+    const NiAVObject* pCur = apObj;
+    int iDepth = 0;
+    while (pCur && pCur != apRoot && iDepth < 128)
+    {
+        kOut = pCur->GetLocalTransform() * kOut;
+        pCur = pCur->GetParent();
+        ++iDepth;
+    }
+    if (pCur != apRoot)
+        return apObj->GetWorldTransform();
+    return kOut;
+}
+
+struct SeamMeshPose
+{
+    NiTriBasedGeom* pGeom;
+    std::vector<NiPoint3> vPos;
+    std::vector<NiPoint3> vNorm;
+    std::vector<SeamMat3> vBindLinear;
+    std::vector<bool> vWelded;
+    std::vector<NiPoint3> vPendingBindNorm;
+    std::vector<bool> vDirty;
+    NiPoint3 kMin;
+    NiPoint3 kMax;
+    bool bAnyDirty;
+
+    SeamMeshPose() : pGeom(0), kMin(NiPoint3::ZERO), kMax(NiPoint3::ZERO), bAnyDirty(false) {}
+};
+
+static bool SeamBuildMeshPose(NiTriBasedGeom* apGeom, const NiAVObject* apRoot, SeamMeshPose& arOut)
+{
+    NiGeometryData* pData = apGeom ? apGeom->GetModelData() : 0;
+    if (!pData)
+        return false;
+    const UInt32 uiVerts = pData->GetVertexCount();
+    const NiPoint3* pVerts = pData->GetVertices();
+    const NiPoint3* pNorms = pData->GetNormals();
+    if (!uiVerts || !pVerts || !pNorms)
+        return false;
+
+    arOut.pGeom = apGeom;
+    arOut.vPos.resize(uiVerts);
+    arOut.vNorm.resize(uiVerts);
+    arOut.vBindLinear.resize(uiVerts);
+    arOut.vWelded.assign(uiVerts, false);
+    arOut.vPendingBindNorm.assign(uiVerts, NiPoint3::ZERO);
+    arOut.vDirty.assign(uiVerts, false);
+    arOut.bAnyDirty = false;
+
+    NiSkinInstance* pSkin = apGeom->GetSkinInstance();
+    NiSkinData* pSkinData = pSkin ? pSkin->GetSkinData() : 0;
+    NiAVObject* const* ppBones = pSkin ? pSkin->GetBones() : 0;
+
+    if (pSkinData && ppBones && pSkinData->GetBoneCount() && pSkinData->GetBoneData())
+    {
+        std::vector<float> vWeightSum(uiVerts, 0.0f);
+        for (UInt32 v = 0; v < uiVerts; v++)
+        {
+            arOut.vPos[v] = NiPoint3::ZERO;
+            SeamMat3Zero(arOut.vBindLinear[v]);
+        }
+        const UInt32 uiBones = pSkinData->GetBoneCount();
+        const NiSkinData::BoneData* pBoneData = pSkinData->GetBoneData();
+        for (UInt32 b = 0; b < uiBones; b++)
+        {
+            if (!ppBones[b] || !pBoneData[b].m_usVerts || !pBoneData[b].m_pkBoneVertData)
+                continue;
+            NiTransform kSkinToRoot = SeamGetTransformToRoot(ppBones[b], apRoot) * pBoneData[b].m_kSkinToBone;
+            NiMatrix3 kScaledRot = kSkinToRoot.m_Rotate * kSkinToRoot.m_fScale;
+            const NiSkinData::BoneVertData* pBVD = pBoneData[b].m_pkBoneVertData;
+            for (UInt32 j = 0; j < pBoneData[b].m_usVerts; j++)
+            {
+                UInt32 v = pBVD[j].m_usVert;
+                if (v >= uiVerts)
+                    continue;
+                float fW = pBVD[j].m_fWeight;
+                NiPoint3 kP = kScaledRot * pVerts[v] + kSkinToRoot.m_Translate;
+                arOut.vPos[v] += kP * fW;
+                SeamMat3AddScaled(arOut.vBindLinear[v], kSkinToRoot.m_Rotate, fW);
+                vWeightSum[v] += fW;
+            }
+        }
+        NiTransform kFallback = SeamGetTransformToRoot(apGeom, apRoot);
+        NiMatrix3 kFallbackScaled = kFallback.m_Rotate * kFallback.m_fScale;
+        for (UInt32 v = 0; v < uiVerts; v++)
+        {
+            if (vWeightSum[v] <= 1e-6f)
+            {
+                arOut.vPos[v] = kFallbackScaled * pVerts[v] + kFallback.m_Translate;
+                arOut.vBindLinear[v] = SeamMat3FromNi(kFallback.m_Rotate, 1.0f);
+            }
+            SeamMat3 kInvT;
+            if (SeamMat3InverseTranspose(arOut.vBindLinear[v], kInvT))
+                arOut.vNorm[v] = SeamMat3MulVec(kInvT, pNorms[v]);
+            else
+                arOut.vNorm[v] = SeamMat3MulVec(arOut.vBindLinear[v], pNorms[v]);
+            arOut.vNorm[v].Unitize();
+        }
+    }
+    else
+    {
+        NiTransform kToRoot = SeamGetTransformToRoot(apGeom, apRoot);
+        NiMatrix3 kScaledRot = kToRoot.m_Rotate * kToRoot.m_fScale;
+        SeamMat3 kLin = SeamMat3FromNi(kToRoot.m_Rotate, 1.0f);
+        for (UInt32 v = 0; v < uiVerts; v++)
+        {
+            arOut.vPos[v] = kScaledRot * pVerts[v] + kToRoot.m_Translate;
+            arOut.vBindLinear[v] = kLin;
+            arOut.vNorm[v] = kToRoot.m_Rotate * pNorms[v];
+            arOut.vNorm[v].Unitize();
+        }
+    }
+
+    arOut.kMin = arOut.vPos[0];
+    arOut.kMax = arOut.vPos[0];
+    for (UInt32 v = 1; v < uiVerts; v++)
+    {
+        const NiPoint3& p = arOut.vPos[v];
+        if (p.x < arOut.kMin.x) arOut.kMin.x = p.x;
+        if (p.y < arOut.kMin.y) arOut.kMin.y = p.y;
+        if (p.z < arOut.kMin.z) arOut.kMin.z = p.z;
+        if (p.x > arOut.kMax.x) arOut.kMax.x = p.x;
+        if (p.y > arOut.kMax.y) arOut.kMax.y = p.y;
+        if (p.z > arOut.kMax.z) arOut.kMax.z = p.z;
+    }
+    return true;
+}
+
+static int SeamClassifyGeom(NiTriBasedGeom* apGeom)
+{
+    const char* pcName = apGeom ? apGeom->GetName() : 0;
+    if (!pcName || !pcName[0])
+        return -1;
+    NiMaterialProperty* pMat = NiDynamicCast(NiMaterialProperty, apGeom->GetProperty(NiProperty::MATERIAL));
+    if (!pMat || !pMat->GetName() || _stricmp(pMat->GetName(), "skin"))
+        return -1;
+    if (!_strnicmp(pcName, "FaceGenFace", 11))
+        return SEAM_HEAD;
+    if (!_strnicmp(pcName, "FaceGenEars", 11))
+        return SEAM_EARS;
+    if (!_strnicmp(pcName, "UpperBody", 9))
+        return SEAM_UPPER_BODY;
+    if (!_strnicmp(pcName, "Arms", 4))
+        return SEAM_ARMS;
+    if (!_strnicmp(pcName, "Hand", 4))
+        return SEAM_HAND;
+    if (!_strnicmp(pcName, "LowerBody", 9))
+        return SEAM_LOWER_BODY;
+    if (!_strnicmp(pcName, "Foot", 4))
+        return SEAM_FOOT;
+    return -1;
+}
+
+static void SeamCollectGeoms(NiAVObject* apObj, NiAVObject* apRoot, std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT], int iDepth)
+{
+    if (!apObj || iDepth > 64)
+        return;
+    NiTriBasedGeom* pGeom = apObj->IsTriBasedGeom();
+    if (pGeom)
+    {
+        int iTier = SeamClassifyGeom(pGeom);
+        if (iTier >= 0 && iTier < SEAM_TIER_COUNT)
+        {
+            SeamMeshPose kPose;
+            if (SeamBuildMeshPose(pGeom, apRoot, kPose))
+                aTiers[iTier].push_back(kPose);
+        }
+        return;
+    }
+    NiNode* pNode = apObj->IsNode();
+    if (!pNode)
+        return;
+    UInt32 uiCount = pNode->GetArrayCount();
+    for (UInt32 i = 0; i < uiCount; i++)
+        SeamCollectGeoms(pNode->GetAt(i), apRoot, aTiers, iDepth + 1);
+}
+
+static bool SeamBoxesOverlap(const SeamMeshPose& arA, const SeamMeshPose& arB, float afTol)
+{
+    return arA.kMax.x + afTol >= arB.kMin.x && arA.kMin.x - afTol <= arB.kMax.x
+        && arA.kMax.y + afTol >= arB.kMin.y && arA.kMin.y - afTol <= arB.kMax.y
+        && arA.kMax.z + afTol >= arB.kMin.z && arA.kMin.z - afTol <= arB.kMax.z;
+}
+
+static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::vector<SeamMeshPose>& arDstTier, float afTol)
+{
+    if (arSrcTier.empty() || arDstTier.empty())
+        return;
+    const float fTolSqr = afTol * afTol;
+    const float fCoincSqr = 1e-8f;
+
+    for (size_t d = 0; d < arDstTier.size(); d++)
+    {
+        SeamMeshPose& rDst = arDstTier[d];
+        const UInt32 uiDstVerts = (UInt32)rDst.vPos.size();
+        for (UInt32 u = 0; u < uiDstVerts; u++)
+        {
+            if (rDst.vWelded[u])
+                continue;
+            const NiPoint3& kP = rDst.vPos[u];
+            float fBestSqr = fTolSqr;
+            int iBestMesh = -1;
+            UInt32 uiBestVert = 0;
+
+            for (size_t s = 0; s < arSrcTier.size(); s++)
+            {
+                const SeamMeshPose& rSrc = arSrcTier[s];
+                if (!SeamBoxesOverlap(rSrc, rDst, afTol))
+                    continue;
+                if (kP.x < rSrc.kMin.x - afTol || kP.x > rSrc.kMax.x + afTol
+                    || kP.y < rSrc.kMin.y - afTol || kP.y > rSrc.kMax.y + afTol
+                    || kP.z < rSrc.kMin.z - afTol || kP.z > rSrc.kMax.z + afTol)
+                    continue;
+                const UInt32 uiSrcVerts = (UInt32)rSrc.vPos.size();
+                for (UInt32 v = 0; v < uiSrcVerts; v++)
+                {
+                    float fDistSqr = (kP - rSrc.vPos[v]).SqrLength();
+                    if (fDistSqr < fBestSqr)
+                    {
+                        fBestSqr = fDistSqr;
+                        iBestMesh = (int)s;
+                        uiBestVert = v;
+                    }
+                }
+            }
+
+            if (iBestMesh < 0)
+                continue;
+
+            // Average only coincident parent vertices (parent UV splits); never pull from child back to parent.
+            const SeamMeshPose& rBestSrc = arSrcTier[iBestMesh];
+            const NiPoint3& kRefPos = rBestSrc.vPos[uiBestVert];
+            NiPoint3 kSrcNorm = rBestSrc.vNorm[uiBestVert];
+            const UInt32 uiSrcVerts = (UInt32)rBestSrc.vPos.size();
+            for (UInt32 v = 0; v < uiSrcVerts; v++)
+            {
+                if (v != uiBestVert && (rBestSrc.vPos[v] - kRefPos).SqrLength() <= fCoincSqr)
+                    kSrcNorm += rBestSrc.vNorm[v];
+            }
+            if (kSrcNorm.Unitize() == 0.0f)
+                continue;
+
+            rDst.vWelded[u] = true;
+            if (kSrcNorm.Dot(rDst.vNorm[u]) >= 0.9999f)
+                continue;
+
+            // Normal matrix forward is (M^-1)^T, so its exact inverse back to bind space is M^T.
+            NiPoint3 kNewBind = SeamMat3MulVecTranspose(rDst.vBindLinear[u], kSrcNorm);
+            if (kNewBind.Unitize() == 0.0f)
+                continue;
+
+            rDst.vNorm[u] = kSrcNorm;
+            rDst.vPendingBindNorm[u] = kNewBind;
+            rDst.vDirty[u] = true;
+            rDst.bAnyDirty = true;
+        }
+    }
+}
+
+static void SeamCommitMeshPose(SeamMeshPose& arPose)
+{
+    if (!arPose.bAnyDirty || !arPose.pGeom)
+        return;
+    NiTriBasedGeom* pGeom = arPose.pGeom;
+    NiGeometryData* pData = pGeom->GetModelData();
+    if (!pData || !pData->GetNormals())
+        return;
+    const UInt32 uiVerts = pData->GetVertexCount();
+
+    // Shared body/armor meshes share NiGeometryData, NiSkinPartition, and TangentSpaceData across actors.
+    // Copy-on-write only when at least one normal actually changes.
+    if (pData->GetRefCount() > 1)
+    {
+        NiPointer<NiObject> spDataCopy = pData->CreateDeepCopy();
+        if (!spDataCopy)
+            return;
+        NiGeometryData* pNewData = (NiGeometryData*)(NiObject*)spDataCopy;
+        pGeom->SetModelData(pNewData);
+        pData = pNewData;
+    }
+
+    NiSkinInstance* pSkin = pGeom->GetSkinInstance();
+    if (pSkin && pSkin->GetSkinPartition() && (pSkin->GetRefCount() > 1 || pSkin->GetSkinPartition()->GetRefCount() > 1))
+    {
+        NiSkinData* pSkinData = pSkin->GetSkinData();
+        if (pSkinData)
+        {
+            UInt32 uiBones = pSkinData->GetBoneCount();
+            NiAVObject** ppBones = uiBones ? new NiAVObject*[uiBones] : 0;
+            if (uiBones)
+                memcpy(ppBones, pSkin->GetBones(), uiBones * sizeof(NiAVObject*));
+            NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
+            NiPointer<NiObject> spPartCopy = pSkin->GetSkinPartition()->CreateDeepCopy();
+            if (spPartCopy)
+                spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
+            pGeom->SetSkinInstance(spNewSkin);
+        }
+    }
+
+    NiPoint3* pNorms = pData->GetNormals();
+    if (!pNorms)
+        return;
+
+    BSShaderProperty* pShade = (BSShaderProperty*)pGeom->GetProperty(NiProperty::SHADE);
+    BSShaderPPLightingProperty* pPP = (pShade && (SInt32)pShade->GetShaderPropertyType() >= 5
+        && (SInt32)pShade->GetShaderPropertyType() <= 10) ? (BSShaderPPLightingProperty*)pShade : 0;
+    bool bUpdateTBN = pPP && !pPP->GetFlag(BSShaderPPLightingProperty::PPLSP_FLAG_MODELSPACENORMALS)
+        && pPP->GetExtraDataPointers()
+        && pPP->GetExtraDataPointers()->pTangentExtraData
+        && pPP->GetExtraDataPointers()->pBinormalExtraData;
+
+    BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
+    if (bUpdateTBN)
+    {
+        if (pPP->GetRefCount() > 1)
+        {
+            NiCloningProcess kProc;
+            BSShaderPPLightingProperty* pClone = (BSShaderPPLightingProperty*)pPP->Clone(kProc);
+            if (pClone)
+            {
+                pGeom->DetachProperty(pPP);
+                pGeom->AttachProperty(pClone);
+                pGeom->UpdateProperties();
+                pPP = pClone;
+            }
+            else
+            {
+                return;
+            }
+        }
+        pTan = pPP->GetExtraDataPointers();
+        if (pTan->GetRefCount() > 1)
+        {
+            BSShaderPPLightingProperty::TangentSpaceData* pNewTan = new BSShaderPPLightingProperty::TangentSpaceData(true);
+            pNewTan->pTangentExtraData = new NiPoint3[uiVerts];
+            pNewTan->pBinormalExtraData = new NiPoint3[uiVerts];
+            memcpy(pNewTan->pTangentExtraData, pTan->pTangentExtraData, uiVerts * sizeof(NiPoint3));
+            memcpy(pNewTan->pBinormalExtraData, pTan->pBinormalExtraData, uiVerts * sizeof(NiPoint3));
+            pPP->StoreExtraDataPointers(pNewTan);
+            pTan = pNewTan;
+        }
+    }
+
+    for (UInt32 u = 0; u < uiVerts; u++)
+    {
+        if (!arPose.vDirty[u])
+            continue;
+        NiPoint3 kOldNorm = pNorms[u];
+        NiPoint3 kNewNorm = arPose.vPendingBindNorm[u];
+        pNorms[u] = kNewNorm;
+        if (bUpdateTBN && pTan && kOldNorm.Unitize() > 0.0f)
+        {
+            NiPoint3 kT = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pTangentExtraData[u]);
+            if (kT.Unitize() > 0.0f)
+                pTan->pTangentExtraData[u] = kT;
+            NiPoint3 kB = SeamRotateMinimalArc(kOldNorm, kNewNorm, pTan->pBinormalExtraData[u]);
+            if (kB.Unitize() > 0.0f)
+                pTan->pBinormalExtraData[u] = kB;
+        }
+    }
+
+    if (bUpdateTBN)
+        pData->SetAdditionalGeometryData(pPP->CreateRendererSpecificProperty(pGeom));
+    // PackSkinnedGeometryBuffer skips STATIC data once its VB chip is valid.
+    pData->SetConsistency(NiGeometryData::MUTABLE);
+    pData->MarkAsChanged(NiGeometryData::NORMAL_MASK);
+}
+}
+#endif
+
 // Name & args src: OR PDB.
 // FUNCTION PC1.2.1 0x00528550 XB1.2.1 0x822754C0 PC1.2 0x00528280 PC1.1 0x0051C780 PC1.0 0x0051CBA0 XB1.0 ?.
 void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
 {
     if (!apRef || !BSFaceGenManager::GetFixNormals())
         return;
+#ifdef VIBLIVION
+    NiNode* p3D = (NiNode*)apRef->Get3D();
+    if (!p3D)
+        return;
+    std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
+    SeamCollectGeoms(p3D, p3D, aTiers, 0);
+
+    // Strictly descending one-way propagation:
+    //   Head -> Ears
+    //   Head -> UpperBody -> Arms -> Hand (UpperBody fallback for Hand if no separate Arms mesh)
+    //   UpperBody -> LowerBody -> Foot
+    SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_EARS], 0.15f);
+    SeamPropagateTier(aTiers[SEAM_HEAD], aTiers[SEAM_UPPER_BODY], 0.5f);
+    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
+    SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
+    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
+    SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_LOWER_BODY], 0.5f);
+    SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
+
+    for (int t = SEAM_EARS; t < SEAM_TIER_COUNT; t++)
+        for (size_t i = 0; i < aTiers[t].size(); i++)
+            SeamCommitMeshPose(aTiers[t][i]);
+#else
     NiNode* p3D = (NiNode*)apRef->Get3D();
     BSFaceGenNiNode* phead = (BSFaceGenNiNode*)(spHeadSkinned = (BSFaceGenNiNode*)apRef->GetFaceNode(0));
     NiAVObject* pHeadObject = (NiAVObject*)BSUtilities::GetObjectByName(p3D, TESRace::GetHeadPartNodeName(RHP_HEAD));
@@ -2342,6 +2842,7 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
             }
         }
     }
+#endif
     if (!GetFormRace())
         return;
     // The face data is gathered from the NPC here rather than through TESRace::GetFaceGenData.

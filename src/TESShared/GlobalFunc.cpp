@@ -1814,9 +1814,67 @@ bool FixNormals(NiGeometry* apSource, NiGeometry* apDest, float afTolerance, boo
     NiPoint3* pvertDestTest = GetGeometryWorldVertices(apDest);
     if (!pvertDestTest)
     {
+#ifdef VIBLIVION
+        delete[] pvertSourceTest;
+#else
         delete pvertSourceTest;
+#endif
         return false;
     }
+#ifdef VIBLIVION
+    NiMatrix3 matrixNormalModify = apDest->GetWorldTransform().m_Rotate.Inverse() * apSource->GetWorldTransform().m_Rotate;
+    const float fTolSqr = afTolerance >= 0.0f ? afTolerance * afTolerance : FLT_MAX;
+    const float fCoincSqr = 1e-8f;
+    for (UInt32 i = 0; i < ivertsDest; i++)
+    {
+        UInt32 iminVert = ivertsSource;
+        float fBestSqr = fTolSqr;
+        for (UInt32 j = 0; j < ivertsSource; j++)
+        {
+            float fDistSqr = (pvertDestTest[i] - pvertSourceTest[j]).SqrLength();
+            if (fDistSqr < fBestSqr)
+            {
+                fBestSqr = fDistSqr;
+                iminVert = j;
+            }
+        }
+        if (iminVert >= ivertsSource)
+            continue;
+        NiPoint3 kSrcNorm = pnormSource[iminVert];
+        for (UInt32 j = 0; j < ivertsSource; j++)
+        {
+            if (j != iminVert && (pvertSourceTest[j] - pvertSourceTest[iminVert]).SqrLength() <= fCoincSqr)
+                kSrcNorm += pnormSource[j];
+        }
+        if (kSrcNorm.Unitize() == 0.0f)
+            continue;
+        NiPoint3 kDstNorm = matrixNormalModify * kSrcNorm;
+        if (kDstNorm.Unitize() == 0.0f)
+            continue;
+        pnormDest[i] = kDstNorm;
+        bResult = true;
+        if (abExtrudeMatches)
+        {
+            if (g_pLastExtrudedGeometry != apSource)
+                pvertSource[iminVert] += (10.0f * pnormSource[iminVert]);
+            pvertDest[i] += (10.0f * kDstNorm);
+        }
+    }
+    if (bResult)
+    {
+        if (abExtrudeMatches)
+        {
+            apSource->GetModelData()->MarkAsChanged(NiGeometryData::VERTEX_MASK | NiGeometryData::NORMAL_MASK);
+            apDest->GetModelData()->MarkAsChanged(NiGeometryData::VERTEX_MASK | NiGeometryData::NORMAL_MASK);
+        }
+        else
+            apDest->GetModelData()->MarkAsChanged(NiGeometryData::NORMAL_MASK);
+    }
+    delete[] pvertSourceTest;
+    delete[] pvertDestTest;
+    g_pLastExtrudedGeometry = apSource;
+    return bResult;
+#else
     NiTransform inverseTransDest;
     apDest->GetWorldTransform().Invert(inverseTransDest);
     NiMatrix3 matrixNormalModify;
@@ -1896,6 +1954,7 @@ bool FixNormals(NiGeometry* apSource, NiGeometry* apDest, float afTolerance, boo
     delete pvertDestTest;
     g_pLastExtrudedGeometry = apSource;
     return bResult;
+#endif
 }
 
 // Index into objectLabel, or -1.
