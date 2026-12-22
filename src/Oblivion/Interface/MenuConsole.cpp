@@ -926,14 +926,12 @@ bool MenuConsole::Idle(SInt32 aiKey)
                 if (pfile && pfile->Open(false, false))
                 {
                     char pstring[0xA28];
-                    while (pfile->GetLine(pstring, 0xA28, '\r'))
+                    while (pfile->GetLine(pstring, 0xA28, '\n'))
                     {
-                        for (UInt32 i = 0; i < strlen(pstring); i++)
-                        {
-                            if (pstring[i] == '\n')
-                                pstring[i] = ' ';
-                        }
-                        if (strlen(pstring) > 1)
+                        size_t len = strlen(pstring);
+                        while (len > 0 && (pstring[len - 1] == '\r' || pstring[len - 1] == '\n'))
+                            pstring[--len] = 0;
+                        if (len > 1)
                         {
                             Interface::PrintLine("> %s", pstring);
                             Script pScript;
