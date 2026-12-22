@@ -182,6 +182,7 @@
 #include "TESShared/Sky/Moon.h"
 #include "TESShared/Sky/Precipitation.h"
 #include "TESShared/Sky/Sky.h"
+#include "TESShared/Sky/Skybox.h"
 #include "TESShared/Sky/Stars.h"
 #include "TESShared/Sky/Sun.h"
 #include "TESShared/SpeedTree/BSTreeManager.h"
@@ -576,6 +577,7 @@ Sky::Sky()
 // FUNCTION PC1.2.1 0x0053FD70 XB1.2.1 0x82293F40 PC1.2 0x0053FDE0 PC1.1 0x00534E50 PC1.0 0x005354E0 XB1.0 ?.
 Sky::~Sky()
 {
+    Skybox::Shutdown();
     if (pAtmosphere)
         delete pAtmosphere;
     if (pStars)
@@ -1442,14 +1444,39 @@ void Sky::Update(float afSecondsPassed)
     else
         uiFlags &= ~4;
 #endif
+    TESObjectCELL* pInteriorCell = tes ? tes->GetInterior() : 0;
+    Skybox::UpdateForCell(pInteriorCell);
     if (eMode == 1 || eMode == 0)
     {
-        spRoot->SetAppCulled(true);
+        bool bShowInteriorSkybox = (eMode == 1) && Skybox::IsActiveForCell(pInteriorCell);
+        spRoot->SetAppCulled(!bShowInteriorSkybox);
+        if (pAtmosphere && pAtmosphere->GetAthmosphereGeo())
+            ((NiAVObject*)pAtmosphere->GetAthmosphereGeo())->SetAppCulled(bShowInteriorSkybox);
+        if (pClouds)
+        {
+            if (pClouds->spClouds[0])
+                pClouds->spClouds[0]->SetAppCulled(bShowInteriorSkybox);
+            if (pClouds->spClouds[1])
+                pClouds->spClouds[1]->SetAppCulled(bShowInteriorSkybox);
+        }
+        if (pSun && pSun->GetSunBaseNode())
+            pSun->GetSunBaseNode()->SetAppCulled(bShowInteriorSkybox);
         pSun->GetSunGlareNode()->SetAppCulled(true);
     }
     else
     {
         spRoot->SetAppCulled(false);
+        if (pAtmosphere && pAtmosphere->GetAthmosphereGeo())
+            ((NiAVObject*)pAtmosphere->GetAthmosphereGeo())->SetAppCulled(false);
+        if (pClouds)
+        {
+            if (pClouds->spClouds[0])
+                pClouds->spClouds[0]->SetAppCulled(false);
+            if (pClouds->spClouds[1])
+                pClouds->spClouds[1]->SetAppCulled(false);
+        }
+        if (pSun && pSun->GetSunBaseNode())
+            pSun->GetSunBaseNode()->SetAppCulled(false);
         pSun->GetSunGlareNode()->SetAppCulled(false);
     }
     UpdateWeather();

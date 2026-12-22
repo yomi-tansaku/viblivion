@@ -1,0 +1,488 @@
+#include "TESShared/Sky/Skybox.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "Gamebryo2.0/CORELIBS/NiMain/NiAlphaProperty.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiColor.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiNode.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiPoint2.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiPoint3.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiSmartPointer.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiSourceTexture.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiTexturingProperty.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiTriShape.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiTriShapeData.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiVertexColorProperty.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiZBufferProperty.h"
+#include "Gamebryo2.0/CORELIBS/NiSystem/NiFile.h"
+#include "Oblivion/Misc/Main.h"
+#include "TESShared/BSSimpleList.h"
+#include "TESShared/FileIO/FileFinder.h"
+#include "TESShared/TESFile.h"
+#include "TESShared/TESForm.h"
+#include "TESShared/TESObjectCELL.h"
+#include "TESShared/TESObjectREFR.h"
+#include "TESShared/TESObjectSTAT.h"
+
+namespace
+{
+    // TES4 record flag marking a deleted form/reference.
+    const UInt32 kFormFlagDeleted = 0x00000020u;
+
+    // 'EDID' subrecord ID in little-endian layout (equivalent to 'DIDE' / 0x44494445,
+    // constructed explicitly to avoid implementation-defined multichar literals).
+    const UInt32 kChunkEDID = (UInt32)'E'
+                            | ((UInt32)'D' << 8)
+                            | ((UInt32)'I' << 16)
+                            | ((UInt32)'D' << 24);
+
+    // Half-width of the skybox cube. Large enough to clear the camera near plane
+    // (~10-15) and small enough to stay inside tight interior far clip planes.
+    const float kHalfSize = 256.0f;
+
+    // Optional prefix stripped from the SkyboxMarker reference EditorID
+    // (no underscore; Oblivion reference EditorIDs cannot contain '_').
+    const char kPrefix[] = "Skybox";
+    const size_t kPrefixLen = sizeof(kPrefix) - 1;
+
+    // Fixed-size path buffer (avoids Windows-only MAX_PATH).
+    const size_t kPathBufSize = 260;
+
+    // Probed texture extensions in priority order.
+    const char* const kExtensions[] = { ".dds", ".tga", ".bmp" };
+    const size_t kExtensionCount = sizeof(kExtensions) / sizeof(kExtensions[0]);
+
+    struct SkyboxFaceDef
+    {
+        const char* pcName;
+        // Corner order: [0] TL, [1] TR, [2] BR, [3] BL when viewed from inside the cube.
+        // Follows Quake 2 st_to_vec / skytexorder {0, 2, 1, 3, 4, 5} mapped to Z-up
+        // (+X East, +Y North, +Z Up) so existing Quake/Source skyboxes stitch seamlessly.
+        float afVerts[4][3];
+    };
+
+    const SkyboxFaceDef kFaces[6] =
+    {
+        // rt (+X plane): axis 0 { 3, -1, 2 }
+        {
+            "rt",
+            {
+                {  kHalfSize,  kHalfSize,  kHalfSize },
+                {  kHalfSize, -kHalfSize,  kHalfSize },
+                {  kHalfSize, -kHalfSize, -kHalfSize },
+                {  kHalfSize,  kHalfSize, -kHalfSize }
+            }
+        },
+        // bk (+Y plane): axis 2 { 1, 3, 2 }
+        {
+            "bk",
+            {
+                { -kHalfSize,  kHalfSize,  kHalfSize },
+                {  kHalfSize,  kHalfSize,  kHalfSize },
+                {  kHalfSize,  kHalfSize, -kHalfSize },
+                { -kHalfSize,  kHalfSize, -kHalfSize }
+            }
+        },
+        // lf (-X plane): axis 1 { -3, 1, 2 }
+        {
+            "lf",
+            {
+                { -kHalfSize, -kHalfSize,  kHalfSize },
+                { -kHalfSize,  kHalfSize,  kHalfSize },
+                { -kHalfSize,  kHalfSize, -kHalfSize },
+                { -kHalfSize, -kHalfSize, -kHalfSize }
+            }
+        },
+        // ft (-Y plane): axis 3 { -1, -3, 2 }
+        {
+            "ft",
+            {
+                {  kHalfSize, -kHalfSize,  kHalfSize },
+                { -kHalfSize, -kHalfSize,  kHalfSize },
+                { -kHalfSize, -kHalfSize, -kHalfSize },
+                {  kHalfSize, -kHalfSize, -kHalfSize }
+            }
+        },
+        // up (+Z plane): axis 4 { -2, -1, 3 }
+        {
+            "up",
+            {
+                { -kHalfSize,  kHalfSize,  kHalfSize },
+                { -kHalfSize, -kHalfSize,  kHalfSize },
+                {  kHalfSize, -kHalfSize,  kHalfSize },
+                {  kHalfSize,  kHalfSize,  kHalfSize }
+            }
+        },
+        // dn (-Z plane): axis 5 { 2, -1, -3 }
+        {
+            "dn",
+            {
+                {  kHalfSize,  kHalfSize, -kHalfSize },
+                {  kHalfSize, -kHalfSize, -kHalfSize },
+                { -kHalfSize, -kHalfSize, -kHalfSize },
+                { -kHalfSize,  kHalfSize, -kHalfSize }
+            }
+        }
+    };
+
+    TESObjectCELL* s_pLastCheckedCell = 0;
+    TESObjectCELL* s_pActiveCell = 0;
+    NiPointer<NiNode> s_spSkyboxNode = 0;
+
+    char ToLowerASCII(char ac)
+    {
+        return (ac >= 'A' && ac <= 'Z') ? static_cast<char>(ac - 'A' + 'a') : ac;
+    }
+
+    bool HasPrefixCI(const char* apStr, const char* apPrefix, size_t auiPrefixLen)
+    {
+        if (!apStr)
+            return false;
+        for (size_t i = 0; i < auiPrefixLen; ++i)
+        {
+            if (apStr[i] == '\0')
+                return false;
+            if (ToLowerASCII(apStr[i]) != ToLowerASCII(apPrefix[i]))
+                return false;
+        }
+        return true;
+    }
+
+    bool StripTrailingDigits(const char* apName, char* apOut, size_t auiOutSize)
+    {
+        if (!apName || !apOut || auiOutSize == 0)
+            return false;
+
+        size_t uiLen = strlen(apName);
+        size_t uiTrimmed = uiLen;
+        while (uiTrimmed > 0 && apName[uiTrimmed - 1] >= '0' && apName[uiTrimmed - 1] <= '9')
+            --uiTrimmed;
+
+        if (uiTrimmed == uiLen || uiTrimmed == 0 || uiTrimmed >= auiOutSize)
+            return false;
+
+        memcpy(apOut, apName, uiTrimmed);
+        apOut[uiTrimmed] = '\0';
+        return true;
+    }
+
+    bool IsSafeSkyboxName(const char* apName)
+    {
+        if (!apName || !apName[0])
+            return false;
+        if (strstr(apName, "..") != 0)
+            return false;
+        for (const char* pc = apName; *pc; ++pc)
+        {
+            if (*pc == '/' || *pc == '\\' || *pc == ':')
+                return false;
+        }
+        return true;
+    }
+
+    bool ReadRefEditorID(TESObjectREFR* apRef, char* apOutEditorID, size_t auiOutSize)
+    {
+        if (!apRef || !apOutEditorID || auiOutSize == 0)
+            return false;
+
+        apOutEditorID[0] = '\0';
+
+        TESFile* pOwningFile = apRef->GetFile(-1);
+        if (!pOwningFile)
+            return false;
+
+        TESFile* pFile = pOwningFile->GetThreadSafeFile();
+        if (!pFile)
+            return false;
+
+        if (!pFile->OpenTES(NiFile::READ_ONLY, false))
+            return false;
+
+        bool bFound = false;
+        if (pFile->FindForm(apRef))
+        {
+            for (UInt32 uiChunk = static_cast<UInt32>(pFile->GetTESChunk());
+                 uiChunk != 0;
+                 uiChunk = pFile->NextChunk() ? static_cast<UInt32>(pFile->GetTESChunk()) : 0)
+            {
+                if (uiChunk == kChunkEDID)
+                {
+                    UInt32 uiSize = pFile->GetChunkSize();
+                    if (uiSize > 0 && uiSize < auiOutSize)
+                    {
+                        memset(apOutEditorID, 0, auiOutSize);
+                        if (pFile->GetChunkData(apOutEditorID, uiSize))
+                        {
+                            apOutEditorID[uiSize] = '\0';
+                            bFound = (apOutEditorID[0] != '\0');
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        pFile->CloseTES();
+        return bFound;
+    }
+
+    NiPointer<NiSourceTexture> LoadFaceTexture(const char* apName, const char* apFace)
+    {
+        if (!FileFinder::pFinder || !apName || !apFace)
+            return 0;
+
+        char acPath[kPathBufSize];
+        for (size_t i = 0; i < kExtensionCount; ++i)
+        {
+            int iWritten = snprintf(
+                acPath,
+                sizeof(acPath),
+                "Textures\\Skyboxes\\%s\\%s%s",
+                apName,
+                apFace,
+                kExtensions[i]);
+
+            if (iWritten < 0 || static_cast<size_t>(iWritten) >= sizeof(acPath))
+                continue;
+
+            if (FileFinder::pFinder->Exist(acPath, 0, FileFinder::SKIP_NONE, 0xFFFFFFFFu) != FileFinder::NOTFOUND)
+            {
+                NiPointer<NiSourceTexture> spTexture =
+                    NiSourceTexture::Create(acPath, NiSourceTexture::ms_kDefaultPrefs, true);
+                if (spTexture)
+                    return spTexture;
+            }
+        }
+
+        return 0;
+    }
+
+    NiPointer<NiNode> BuildSkyboxNode(const char* apName)
+    {
+        NiPointer<NiNode> spRoot = 0;
+        size_t uiLoadedFaces = 0;
+
+        for (size_t i = 0; i < 6; ++i)
+        {
+            const SkyboxFaceDef& kFace = kFaces[i];
+            NiPointer<NiSourceTexture> spTexture = LoadFaceTexture(apName, kFace.pcName);
+            if (!spTexture)
+                continue;
+
+            // Create the node and shared properties only once at least one face exists,
+            // so failed candidate probes (e.g. "Stormy01" before "Stormy") allocate nothing.
+            if (!spRoot)
+            {
+                spRoot = new NiNode(0);
+                spRoot->SetName("Interior Skybox");
+                spRoot->SetSelectiveUpdate(true);
+
+                // Disable depth testing and writing so the skybox sits behind room geometry
+                // regardless of actual world scale.
+                NiPointer<NiZBufferProperty> spZBuffer = new NiZBufferProperty;
+                spZBuffer->SetZBufferTest(false);
+                spZBuffer->SetZBufferWrite(false);
+                spRoot->AttachProperty(spZBuffer);
+
+                // Ignore vertex colors and use emissive-only lighting so interior lights
+                // do not darken or tint the skybox textures.
+                NiPointer<NiVertexColorProperty> spVertexColor = new NiVertexColorProperty;
+                spVertexColor->SetSourceMode(NiVertexColorProperty::SOURCE_IGNORE);
+                spVertexColor->SetLightingMode(NiVertexColorProperty::LIGHTING_E);
+                spRoot->AttachProperty(spVertexColor);
+
+                NiPointer<NiMaterialProperty> spMaterial = new NiMaterialProperty;
+                spMaterial->SetAmbientColor(NiColor::BLACK);
+                spMaterial->SetDiffuseColor(NiColor::BLACK);
+                spMaterial->SetSpecularColor(NiColor::BLACK);
+                spMaterial->SetEmittance(NiColor::WHITE);
+                spMaterial->SetAlpha(1.0f);
+                spRoot->AttachProperty(spMaterial);
+
+                // Override the alpha blending enabled on Sky::spRoot so 32-bit textures
+                // with empty alpha channels still draw opaque.
+                NiPointer<NiAlphaProperty> spAlpha = new NiAlphaProperty;
+                spAlpha->SetAlphaBlending(false);
+                spAlpha->SetAlphaTesting(false);
+                spRoot->AttachProperty(spAlpha);
+            }
+
+            NiPoint3* pkVertices = new NiPoint3[4];
+            for (size_t v = 0; v < 4; ++v)
+            {
+                pkVertices[v].x = kFace.afVerts[v][0];
+                pkVertices[v].y = kFace.afVerts[v][1];
+                pkVertices[v].z = kFace.afVerts[v][2];
+            }
+
+            // OpenGL top-down UVs: (0,0) top-left, (1,1) bottom-right.
+            NiPoint2* pkUVs = new NiPoint2[4];
+            pkUVs[0] = NiPoint2(0.0f, 0.0f); // TL
+            pkUVs[1] = NiPoint2(1.0f, 0.0f); // TR
+            pkUVs[2] = NiPoint2(1.0f, 1.0f); // BR
+            pkUVs[3] = NiPoint2(0.0f, 1.0f); // BL
+
+            // Clockwise inward-facing DirectX winding (TL->TR->BR, TL->BR->BL).
+            UInt16* pusIndices = new UInt16[6];
+            pusIndices[0] = 0;
+            pusIndices[1] = 1;
+            pusIndices[2] = 2;
+            pusIndices[3] = 0;
+            pusIndices[4] = 2;
+            pusIndices[5] = 3;
+
+            NiTriShapeData* pData = new NiTriShapeData(
+                4,
+                pkVertices,
+                0,
+                0,
+                pkUVs,
+                1,
+                NiGeometryData::NBT_METHOD_NONE,
+                2,
+                pusIndices);
+
+            NiPointer<NiTriShape> spFace = new NiTriShape(pData);
+            spFace->SetName(kFace.pcName);
+
+            NiPointer<NiTexturingProperty> spTexProp = new NiTexturingProperty;
+            spTexProp->SetApplyMode(NiTexturingProperty::APPLY_MODULATE);
+            spTexProp->SetBaseTexture(spTexture);
+            spTexProp->SetBaseFilterMode(NiTexturingProperty::FILTER_BILERP);
+            spTexProp->SetBaseClampMode(NiTexturingProperty::CLAMP_S_CLAMP_T);
+            spFace->AttachProperty(spTexProp);
+
+            spRoot->AttachChild(spFace, false);
+            ++uiLoadedFaces;
+        }
+
+        if (uiLoadedFaces == 0)
+            return 0;
+
+        return spRoot;
+    }
+
+    NiPointer<NiNode> TryBuildForNameAndBase(const char* apName)
+    {
+        if (!IsSafeSkyboxName(apName))
+            return 0;
+
+        // Exact folder name wins first so e.g. "Stormy01" can still be its own skybox.
+        NiPointer<NiNode> spNode = BuildSkyboxNode(apName);
+        if (spNode)
+            return spNode;
+
+        // Fallback: strip trailing digits ("Stormy01", "Stormy02", ... -> "Stormy")
+        // so multiple interior cells can reuse the same skybox with unique ref IDs.
+        char acBase[kPathBufSize];
+        if (StripTrailingDigits(apName, acBase, sizeof(acBase)) && IsSafeSkyboxName(acBase))
+            return BuildSkyboxNode(acBase);
+
+        return 0;
+    }
+
+    NiPointer<NiNode> TryBuildSkyboxForEditorID(const char* apEditorID)
+    {
+        if (!apEditorID || !apEditorID[0])
+            return 0;
+
+        // 1. Exact EditorID, then with trailing digits stripped.
+        NiPointer<NiNode> spNode = TryBuildForNameAndBase(apEditorID);
+        if (spNode)
+            return spNode;
+
+        // 2. Optional "Skybox" prefix (case-insensitive, e.g. "SkyboxStormy01" -> "Stormy").
+        if (HasPrefixCI(apEditorID, kPrefix, kPrefixLen))
+        {
+            const char* pcAfter = apEditorID + kPrefixLen;
+            if (pcAfter[0])
+                return TryBuildForNameAndBase(pcAfter);
+        }
+
+        return 0;
+    }
+}
+
+namespace Skybox
+{
+    void UpdateForCell(TESObjectCELL* apInteriorCell)
+    {
+        if (!apInteriorCell || !apInteriorCell->GetInterior())
+        {
+            Shutdown();
+            return;
+        }
+
+        if (apInteriorCell == s_pLastCheckedCell)
+            return;
+
+        Shutdown();
+
+        // Main::spSkyRoot is protected; Main::SkyRootNode() is its public accessor.
+        NiNode* pSkyRoot = Main::SkyRootNode();
+        if (!pSkyRoot)
+            return;
+
+        s_pLastCheckedCell = apInteriorCell;
+
+        TESForm* pMarkerForm = TESForm::GetFormByEditorID("SkyboxMarker");
+        if (!pMarkerForm)
+            return;
+
+        BSSimpleList<TESObjectREFR*>* pRefList = apInteriorCell->GetRefList();
+        if (!pRefList)
+            return;
+
+        char acEditorID[kPathBufSize];
+        NiPointer<NiNode> spNode = 0;
+
+        for (BSSimpleList<TESObjectREFR*>* pNode = pRefList; pNode; pNode = pNode->m_pkNext)
+        {
+            TESObjectREFR* pRef = pNode->m_item;
+            if (!pRef)
+                continue;
+            if ((pRef->GetFormFlags() & kFormFlagDeleted) != 0)
+                continue;
+            if (pRef->GetObjectReference() != pMarkerForm)
+                continue;
+
+            if (ReadRefEditorID(pRef, acEditorID, sizeof(acEditorID)))
+            {
+                spNode = TryBuildSkyboxForEditorID(acEditorID);
+                if (spNode)
+                    break;
+            }
+        }
+
+        if (!spNode)
+            return;
+
+        pSkyRoot->AttachChild(spNode, false);
+        spNode->UpdateProperties();
+        spNode->UpdateEffects();
+        spNode->Update(0.0f, true);
+
+        s_spSkyboxNode = spNode;
+        s_pActiveCell = apInteriorCell;
+    }
+
+    bool IsActiveForCell(TESObjectCELL* apCell)
+    {
+        return apCell && apCell == s_pActiveCell && s_spSkyboxNode != 0;
+    }
+
+    void Shutdown()
+    {
+        if (s_spSkyboxNode)
+        {
+            NiNode* pParent = s_spSkyboxNode->GetParent();
+            if (pParent)
+                pParent->DetachChild(s_spSkyboxNode);
+            s_spSkyboxNode = 0;
+        }
+        s_pActiveCell = 0;
+        s_pLastCheckedCell = 0;
+    }
+}
