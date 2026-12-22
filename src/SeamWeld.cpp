@@ -619,10 +619,10 @@ static bool SeamCollectKeptTris(const NiGeometryData* apData, UInt32 auiVerts, c
     {
         const NiTriShapeData* pShape = (const NiTriShapeData*)apData;
         const UInt16* pTris = pShape->GetTriList();
-        const UInt32 uiTriCount = pShape->GetTriangleCount();
+        const size_t uiTriCount = pShape->GetTriangleCount();
         if (!pTris || uiTriCount * 3 > pShape->GetTriListLength())
             return false;
-        for (UInt32 t = 0; t < uiTriCount; t++)
+        for (size_t t = 0; t < uiTriCount; t++)
         {
             UInt32 i0 = pTris[t * 3];
             UInt32 i1 = pTris[t * 3 + 1];
@@ -1312,7 +1312,6 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
         spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
         pGeom->SetSkinInstance(spNewSkin);
-        pSkin = spNewSkin;
     }
     else if (pSkin && pSkin->GetSkinPartition())
     {
