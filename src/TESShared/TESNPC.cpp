@@ -3006,7 +3006,8 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
                     kT.Unitize();
                 }
                 NiPoint3 kB = pTan->pBinormalExtraData[u] - kNewNorm * kNewNorm.Dot(pTan->pBinormalExtraData[u]);
-                if (kB.Unitize() == 0.0f || !SeamIsFinite(kB))
+                kB -= kT * kT.Dot(kB);
+                if (kB.Unitize() <= 1e-4f || !SeamIsFinite(kB))
                 {
                     kB = kNewNorm.Cross(kT);
                     kB.Unitize();
