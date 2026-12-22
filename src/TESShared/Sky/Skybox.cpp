@@ -39,9 +39,9 @@ namespace
                             | ((UInt32)'I' << 16)
                             | ((UInt32)'D' << 24);
 
-    // Half-width of the skybox cube. Large enough to clear the camera near plane
-    // (~10-15) and small enough to stay inside tight interior far clip planes.
-    const float kHalfSize = 256.0f;
+    // Half-width of the skybox cube (2048 -> 4096x4096x4096 box, corners at ~3547 units).
+    // Clears the 3rd-person camera max zoom (600) while staying inside standard far clip planes.
+    const float kHalfSize = 2048.0f;
 
     // Optional prefix stripped from the SkyboxMarker reference EditorID
     // (no underscore; Oblivion reference EditorIDs cannot contain '_').
@@ -190,7 +190,7 @@ namespace
     {
         if (!apName || !apName[0])
             return false;
-        if (strstr(apName, "..") != 0)
+        if (strcmp(apName, ".") == 0 || strstr(apName, "..") != 0)
             return false;
         for (const char* pc = apName; *pc; ++pc)
         {
@@ -200,7 +200,7 @@ namespace
         return true;
     }
 
-    bool ReadFormEditorID(TESForm* apForm, char* apOutEditorID, size_t auiOutSize, bool abLogMissingEDID)
+    bool ReadFormEditorID(TESForm* apForm, char* apOutEditorID, size_t auiOutSize)
     {
         if (!apForm || !apOutEditorID || auiOutSize == 0)
             return false;
@@ -209,29 +209,14 @@ namespace
 
         TESFile* pOwningFile = apForm->GetFile(-1);
         if (!pOwningFile)
-        {
-            if (abLogMissingEDID)
-            {
-                fprintf(stderr, "[Skybox] Form 0x%08X has no owning plugin file\n",
-                    static_cast<unsigned int>(apForm->GetFormID()));
-            }
             return false;
-        }
 
         TESFile* pFile = pOwningFile->GetThreadSafeFile();
         if (!pFile)
-        {
-            if (abLogMissingEDID)
-                fprintf(stderr, "[Skybox] GetThreadSafeFile failed for '%s'\n", pOwningFile->GetFilename());
             return false;
-        }
 
         if (!pFile->OpenTES(NiFile::READ_ONLY, false))
-        {
-            if (abLogMissingEDID)
-                fprintf(stderr, "[Skybox] OpenTES failed for '%s'\n", pOwningFile->GetFilename());
             return false;
-        }
 
         bool bFound = false;
         if (pFile->FindForm(apForm))
@@ -255,16 +240,6 @@ namespace
                     break;
                 }
             }
-            if (!bFound && abLogMissingEDID)
-            {
-                fprintf(stderr, "[Skybox] EDID subrecord not found in '%s' for form 0x%08X\n",
-                    pOwningFile->GetFilename(), static_cast<unsigned int>(apForm->GetFormID()));
-            }
-        }
-        else if (abLogMissingEDID)
-        {
-            fprintf(stderr, "[Skybox] FindForm failed in '%s' for form 0x%08X\n",
-                pOwningFile->GetFilename(), static_cast<unsigned int>(apForm->GetFormID()));
         }
 
         pFile->CloseTES();
@@ -283,15 +258,6 @@ namespace
         // Retail Oblivion drops EditorIDs for static (STAT) base forms at runtime,
         // so GetFormByEditorID("SkyboxMarker") can return 0 even when the plugin is loaded.
         // Fall back to reading unique non-Oblivion.esm base forms' EDID subrecords directly.
-        static bool s_bLoggedFallback = false;
-        if (!s_bLoggedFallback)
-        {
-            fprintf(stderr,
-                "[Skybox] GetFormByEditorID('%s') returned 0; falling back to plugin EDID lookup\n",
-                kMarkerEditorID);
-            s_bLoggedFallback = true;
-        }
-
         BSSimpleList<TESObjectREFR*>* pRefList = apCell->GetRefList();
         if (!pRefList)
             return 0;
@@ -331,13 +297,9 @@ namespace
             if (!pBaseFile || !pBaseFile->GetFilename() || EqualsCI(pBaseFile->GetFilename(), "Oblivion.esm"))
                 continue;
 
-            if (ReadFormEditorID(pBase, acEditorID, sizeof(acEditorID), false) &&
+            if (ReadFormEditorID(pBase, acEditorID, sizeof(acEditorID)) &&
                 EqualsCI(acEditorID, kMarkerEditorID))
             {
-                fprintf(stderr, "[Skybox] Found base form '%s' (0x%08X) in '%s' via EDID fallback\n",
-                    kMarkerEditorID,
-                    static_cast<unsigned int>(pBase->GetFormID()),
-                    pBaseFile->GetFilename());
                 s_pCachedMarkerForm = pBase;
                 return pBase;
             }
@@ -398,8 +360,8 @@ namespace
                 spRoot->SetName("Interior Skybox");
                 spRoot->SetSelectiveUpdate(true);
 
-                // Disable depth testing and writing so the skybox sits behind room geometry
-                // regardless of actual world scale.
+                // Disable depth testing and writing on the node properties (note: SkyShader's
+                // base pass overrides D3DRS_ZENABLE to 1 / LESSEQUAL with ZWRITEENABLE = 0).
                 NiPointer<NiZBufferProperty> spZBuffer = new NiZBufferProperty;
                 spZBuffer->SetZBufferTest(false);
                 spZBuffer->SetZBufferWrite(false);
@@ -486,8 +448,6 @@ namespace
         if (uiLoadedFaces == 0)
             return 0;
 
-        fprintf(stderr, "[Skybox] Loaded %u/6 faces from 'Textures\\Skyboxes\\%s\\'\n",
-            static_cast<unsigned int>(uiLoadedFaces), apName);
         return spRoot;
     }
 
@@ -573,14 +533,11 @@ namespace Skybox
             if (pRef->GetObjectReference() != pMarkerForm)
                 continue;
 
-            if (ReadFormEditorID(pRef, acEditorID, sizeof(acEditorID), true))
+            if (ReadFormEditorID(pRef, acEditorID, sizeof(acEditorID)))
             {
-                fprintf(stderr, "[Skybox] Found SkyboxMarker ref 0x%08X -> EDID='%s'\n",
-                    static_cast<unsigned int>(pRef->GetFormID()), acEditorID);
                 spNode = TryBuildSkyboxForEditorID(acEditorID);
                 if (spNode)
                     break;
-                fprintf(stderr, "[Skybox] No matching textures found for EDID='%s'\n", acEditorID);
             }
         }
 
@@ -589,7 +546,7 @@ namespace Skybox
 
         apSkyRoot->AttachChild(spNode, false);
         spNode->UpdateProperties();
-        bool bPrepared = BSShaderManager::PrepareObject(
+        (void)BSShaderManager::PrepareObject(
             spNode,
             BSShaderManager::BSSM_SHADER_SKY,
             false,
@@ -597,7 +554,6 @@ namespace Skybox
         // SkyShaderProperty defaults to SO_OTHER (8), which sets g_akSkyColors[0] to black.
         // SO_MOON_SHADOW (7) uses BSSM_SKYBASEPRE only, reads NiTexturingProperty::GetBaseMap(),
         // skips cloud scrolling / horizon fade / stage-1 blend maps, and passes VertexColor through.
-        UInt32 uiConfiguredFaces = 0;
         UInt32 uiChildCount = spNode->GetArrayCount();
         for (UInt32 i = 0; i < uiChildCount; ++i)
         {
@@ -611,14 +567,8 @@ namespace Skybox
                 pSkyProp->soType = SkyShaderProperty::SO_MOON_SHADOW;
                 pSkyProp->VertexColor = NiColorA::WHITE;
                 pSkyProp->fBlendValue = 0.0f;
-                ++uiConfiguredFaces;
             }
         }
-        fprintf(stderr,
-            "[Skybox] PrepareObject(BSSM_SHADER_SKY) returned %d (configured %u/%u SkyShaderProperty faces)\n",
-            bPrepared ? 1 : 0,
-            static_cast<unsigned int>(uiConfiguredFaces),
-            static_cast<unsigned int>(uiChildCount));
         spNode->UpdateProperties();
         spNode->UpdateEffects();
         spNode->Update(0.0f, true);

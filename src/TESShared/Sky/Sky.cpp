@@ -1444,48 +1444,40 @@ void Sky::Update(float afSecondsPassed)
     else
         uiFlags &= ~4;
 #endif
-    TESObjectCELL* pInteriorCell = tes ? tes->GetInterior() : 0;
+    TESObjectCELL* pInteriorCell = (tes && eMode == SM_INTERIOR) ? tes->GetInterior() : 0;
     Skybox::UpdateForCell(pInteriorCell, spRoot);
-    bool bShowInteriorSkybox = (eMode == 1) && Skybox::IsActiveForCell(pInteriorCell);
+    bool bShowInteriorSkybox = Skybox::IsActiveForCell(pInteriorCell);
     if (eMode == 1 || eMode == 0)
     {
         spRoot->SetAppCulled(!bShowInteriorSkybox);
-        if (pAtmosphere && pAtmosphere->GetAthmosphereGeo())
-            ((NiAVObject*)pAtmosphere->GetAthmosphereGeo())->SetAppCulled(bShowInteriorSkybox);
-        if (pClouds)
-        {
-            if (pClouds->spClouds[0])
-                pClouds->spClouds[0]->SetAppCulled(bShowInteriorSkybox);
-            if (pClouds->spClouds[1])
-                pClouds->spClouds[1]->SetAppCulled(bShowInteriorSkybox);
-        }
+        if (pAtmosphere && pAtmosphere->GetRoot())
+            pAtmosphere->GetRoot()->SetAppCulled(bShowInteriorSkybox);
+        if (pClouds && pClouds->GetRoot())
+            pClouds->GetRoot()->SetAppCulled(bShowInteriorSkybox);
         if (pSun && pSun->GetSunBaseNode())
             pSun->GetSunBaseNode()->SetAppCulled(bShowInteriorSkybox);
         if (spMoonsRoot)
             spMoonsRoot->SetAppCulled(bShowInteriorSkybox);
         if (pStars && pStars->GetRoot())
             pStars->GetRoot()->SetAppCulled(bShowInteriorSkybox);
-        pSun->GetSunGlareNode()->SetAppCulled(true);
+        if (pSun && pSun->GetSunGlareNode())
+            pSun->GetSunGlareNode()->SetAppCulled(true);
     }
     else
     {
         spRoot->SetAppCulled(false);
-        if (pAtmosphere && pAtmosphere->GetAthmosphereGeo())
-            ((NiAVObject*)pAtmosphere->GetAthmosphereGeo())->SetAppCulled(false);
-        if (pClouds)
-        {
-            if (pClouds->spClouds[0])
-                pClouds->spClouds[0]->SetAppCulled(false);
-            if (pClouds->spClouds[1])
-                pClouds->spClouds[1]->SetAppCulled(false);
-        }
+        if (pAtmosphere && pAtmosphere->GetRoot())
+            pAtmosphere->GetRoot()->SetAppCulled(false);
+        if (pClouds && pClouds->GetRoot())
+            pClouds->GetRoot()->SetAppCulled(false);
         if (pSun && pSun->GetSunBaseNode())
             pSun->GetSunBaseNode()->SetAppCulled(false);
         if (spMoonsRoot)
             spMoonsRoot->SetAppCulled(false);
         if (pStars && pStars->GetRoot())
             pStars->GetRoot()->SetAppCulled(false);
-        pSun->GetSunGlareNode()->SetAppCulled(false);
+        if (pSun && pSun->GetSunGlareNode())
+            pSun->GetSunGlareNode()->SetAppCulled(false);
     }
     UpdateWeather();
     if (pSaveLoadGame->GetLoading())
@@ -1518,15 +1510,10 @@ void Sky::Update(float afSecondsPassed)
     if (bShowInteriorSkybox)
     {
         // Re-apply culling after Atmosphere/Clouds/Sun/Moon Update() calls, which can un-cull them.
-        if (pAtmosphere && pAtmosphere->GetAthmosphereGeo())
-            ((NiAVObject*)pAtmosphere->GetAthmosphereGeo())->SetAppCulled(true);
-        if (pClouds)
-        {
-            if (pClouds->spClouds[0])
-                pClouds->spClouds[0]->SetAppCulled(true);
-            if (pClouds->spClouds[1])
-                pClouds->spClouds[1]->SetAppCulled(true);
-        }
+        if (pAtmosphere && pAtmosphere->GetRoot())
+            pAtmosphere->GetRoot()->SetAppCulled(true);
+        if (pClouds && pClouds->GetRoot())
+            pClouds->GetRoot()->SetAppCulled(true);
         if (pSun && pSun->GetSunBaseNode())
             pSun->GetSunBaseNode()->SetAppCulled(true);
         if (pSun && pSun->GetSunGlareNode())
