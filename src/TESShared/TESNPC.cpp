@@ -2936,7 +2936,7 @@ static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
     // Canonicalize coincident bind-space vertices so internal UV seams count as 2-face edges, not open rims.
     const float fInvCell = 1000.0f;
     const float fCoincSqr = 1e-8f;
-    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() * 2);
+    const size_t uiBuckets = SeamNextPow2(vKeptTris.size() / 2);
     const UInt32 uiMask = (UInt32)(uiBuckets - 1);
     std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
     std::vector<int>& vHeads = arScratch.vHeads;
@@ -2981,7 +2981,7 @@ static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
         vCanon[v] = iFound;
     }
 
-    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size() * 2);
+    const size_t uiEdgeBuckets = SeamNextPow2(vKeptTris.size());
     const UInt32 uiEdgeMask = (UInt32)(uiEdgeBuckets - 1);
     std::vector<SeamEdgeEntry>& vEdges = arScratch.vEdges;
     std::vector<int>& vEdgeHeads = arScratch.vEdgeHeads;
