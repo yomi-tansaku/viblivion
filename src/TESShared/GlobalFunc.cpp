@@ -1862,10 +1862,10 @@ bool FixNormals(NiGeometry* apSource, NiGeometry* apDest, float afTolerance, boo
     }
     if (bResult)
     {
-        apDest->GetModelData()->SetConsistency(NiGeometryData::MUTABLE);
+        apDest->GetModelData()->AddKeepFlags(NiGeometryData::KEEP_XYZ | NiGeometryData::KEEP_NORM);
         if (abExtrudeMatches)
         {
-            apSource->GetModelData()->SetConsistency(NiGeometryData::MUTABLE);
+            apSource->GetModelData()->AddKeepFlags(NiGeometryData::KEEP_XYZ | NiGeometryData::KEEP_NORM);
             apSource->GetModelData()->MarkAsChanged(NiGeometryData::VERTEX_MASK | NiGeometryData::NORMAL_MASK);
             apDest->GetModelData()->MarkAsChanged(NiGeometryData::VERTEX_MASK | NiGeometryData::NORMAL_MASK);
         }

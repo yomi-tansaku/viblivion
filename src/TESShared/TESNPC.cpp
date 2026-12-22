@@ -43,6 +43,11 @@
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCamera.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCloningProcess.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiGeometry.h"
+#ifdef VIBLIVION
+#include "Gamebryo2.0/CORELIBS/NiMain/NiRenderer.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiTriShapeData.h"
+#include "Gamebryo2.0/CORELIBS/NiMain/NiTriStripsData.h"
+#endif
 #include "Gamebryo2.0/CORELIBS/NiMain/NiLines.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMath.h"
@@ -2791,6 +2796,86 @@ static void SeamPropagateTier(const std::vector<SeamMeshPose>& arSrcTier, std::v
     }
 }
 
+static NiPointer<NiObject> SeamCloneGeometryData(NiGeometryData* apSrc)
+{
+    if (!apSrc)
+        return 0;
+    const UInt16 uiVerts = apSrc->GetVertexCount();
+    const UInt16 uiTexSets = apSrc->GetTextureSets();
+    const NiGeometryData::DataFlags eNBT = apSrc->GetNormalBinormalTangentMethod();
+
+    const bool bIsShape = apSrc->IsKindOf(&NiTriShapeData::ms_RTTI);
+    const bool bIsStrips = !bIsShape && apSrc->IsKindOf(&NiTriStripsData::ms_RTTI);
+    if (!bIsShape && !bIsStrips)
+        return apSrc->CreateDeepCopy();
+
+    NiTriBasedGeomData* pTriSrc = (NiTriBasedGeomData*)apSrc;
+    const UInt16 uiTris = pTriSrc->GetTriangleCount();
+
+    if (bIsShape)
+    {
+        NiTriShapeData* pShapeSrc = (NiTriShapeData*)apSrc;
+        const UInt32 uiTriListLen = pShapeSrc->GetTriListLength();
+        const UInt16* pSrcTris = pShapeSrc->GetTriList();
+        if (!pSrcTris || !uiTriListLen)
+            return apSrc->CreateDeepCopy();
+        NiPoint3* pV = (uiVerts && apSrc->GetVertices()) ? new NiPoint3[uiVerts] : 0;
+        NiPoint3* pN = (uiVerts && apSrc->GetNormals()) ? new NiPoint3[uiVerts] : 0;
+        NiColorA* pC = (uiVerts && apSrc->GetColors()) ? new NiColorA[uiVerts] : 0;
+        UInt32 uiUVCount = (UInt32)uiVerts * (UInt32)uiTexSets;
+        NiPoint2* pT = (uiUVCount && apSrc->GetTextures()) ? new NiPoint2[uiUVCount] : 0;
+        UInt16* pTris = new UInt16[uiTriListLen];
+        if (pV) memcpy(pV, apSrc->GetVertices(), uiVerts * sizeof(NiPoint3));
+        if (pN) memcpy(pN, apSrc->GetNormals(), uiVerts * sizeof(NiPoint3));
+        if (pC) memcpy(pC, apSrc->GetColors(), uiVerts * sizeof(NiColorA));
+        if (pT) memcpy(pT, apSrc->GetTextures(), uiUVCount * sizeof(NiPoint2));
+        memcpy(pTris, pSrcTris, uiTriListLen * sizeof(UInt16));
+
+        NiTriShapeData* pCopy = new NiTriShapeData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, pTris);
+        pCopy->SetBound(apSrc->GetBound());
+        pCopy->SetKeepFlags(apSrc->GetKeepFlags());
+        pCopy->SetCompressFlags(apSrc->GetCompressFlags());
+        pCopy->SetAdditionalGeometryData(apSrc->GetAdditionalGeometryData());
+        pCopy->SetActiveVertexCount(apSrc->GetActiveVertexCount());
+        pCopy->SetActiveTriangleCount(pTriSrc->GetActiveTriangleCount());
+        pCopy->SetConsistency(apSrc->GetConsistency());
+        return pCopy;
+    }
+
+    NiTriStripsData* pStripsSrc = (NiTriStripsData*)apSrc;
+    const UInt16 uiStrips = pStripsSrc->GetStripCount();
+    const UInt16* pSrcLens = pStripsSrc->GetStripLengths();
+    const UInt16* pSrcLists = pStripsSrc->GetStripLists();
+    const UInt32 uiListSum = pStripsSrc->GetStripLengthSum();
+    if (!uiStrips || !pSrcLens || !pSrcLists || !uiListSum)
+        return apSrc->CreateDeepCopy();
+
+    NiPoint3* pV = (uiVerts && apSrc->GetVertices()) ? new NiPoint3[uiVerts] : 0;
+    NiPoint3* pN = (uiVerts && apSrc->GetNormals()) ? new NiPoint3[uiVerts] : 0;
+    NiColorA* pC = (uiVerts && apSrc->GetColors()) ? new NiColorA[uiVerts] : 0;
+    UInt32 uiUVCount = (UInt32)uiVerts * (UInt32)uiTexSets;
+    NiPoint2* pT = (uiUVCount && apSrc->GetTextures()) ? new NiPoint2[uiUVCount] : 0;
+    // NiTriStripsData::~NiTriStripsData releases strip lengths with NiFree and strip lists with delete[].
+    UInt16* pLens = NiAlloc(UInt16, uiStrips);
+    UInt16* pLists = new UInt16[uiListSum];
+    if (pV) memcpy(pV, apSrc->GetVertices(), uiVerts * sizeof(NiPoint3));
+    if (pN) memcpy(pN, apSrc->GetNormals(), uiVerts * sizeof(NiPoint3));
+    if (pC) memcpy(pC, apSrc->GetColors(), uiVerts * sizeof(NiColorA));
+    if (pT) memcpy(pT, apSrc->GetTextures(), uiUVCount * sizeof(NiPoint2));
+    memcpy(pLens, pSrcLens, uiStrips * sizeof(UInt16));
+    memcpy(pLists, pSrcLists, uiListSum * sizeof(UInt16));
+
+    NiTriStripsData* pCopy = new NiTriStripsData(uiVerts, pV, pN, pC, pT, uiTexSets, eNBT, uiTris, uiStrips, pLens, pLists);
+    pCopy->SetBound(apSrc->GetBound());
+    pCopy->SetKeepFlags(apSrc->GetKeepFlags());
+    pCopy->SetCompressFlags(apSrc->GetCompressFlags());
+    pCopy->SetAdditionalGeometryData(apSrc->GetAdditionalGeometryData());
+    pCopy->SetActiveVertexCount(apSrc->GetActiveVertexCount());
+    pCopy->SetActiveTriangleCount(pTriSrc->GetActiveTriangleCount());
+    pCopy->SetConsistency(apSrc->GetConsistency());
+    return pCopy;
+}
+
 static void SeamCommitMeshPose(SeamMeshPose& arPose)
 {
     if (!arPose.bAnyDirty || !arPose.pGeom)
@@ -2807,7 +2892,7 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
     NiGeometryData* pTargetData = pData;
     if (pData->GetRefCount() > 1)
     {
-        spDataCopy = pData->CreateDeepCopy();
+        spDataCopy = SeamCloneGeometryData(pData);
         if (!spDataCopy)
             return;
         pTargetData = (NiGeometryData*)(NiObject*)spDataCopy;
@@ -2825,7 +2910,7 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         pSkinData = pSkin->GetSkinData();
         if (pSkinData)
         {
-            spPartCopy = pSkin->GetSkinPartition()->CreateDeepCopy();
+            spPartCopy = pSkin->GetSkinPartition()->CloneFast();
             if (!spPartCopy)
                 return;
         }
@@ -2848,6 +2933,9 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         spPPClone = (BSShaderPPLightingProperty*)pPP->Clone(kProc);
         if (!spPPClone)
             return;
+        // BSShaderLightingProperty::CopyMembers omits lighting metadata; copy scalar fields here.
+        spPPClone->fForcedDarkness = pPP->fForcedDarkness;
+        spPPClone->uiReferenceID = pPP->uiReferenceID;
     }
 
     if (spDataCopy)
@@ -2864,16 +2952,32 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
         NiPointer<NiSkinInstance> spNewSkin = new NiSkinInstance(pSkinData, pSkin->GetRootParent(), ppBones);
         spNewSkin->SetSkinPartition((NiSkinPartition*)(NiObject*)spPartCopy);
         pGeom->SetSkinInstance(spNewSkin);
+        pSkin = spNewSkin;
     }
+    else if (pSkin && pSkin->GetSkinPartition()
+        && pSkin->GetSkinPartition()->GetPartitionCount() > 0
+        && pSkin->GetSkinPartition()->GetPartitions()
+        && pSkin->GetSkinPartition()->GetPartitions()[0].m_pkBuffData)
+    {
+        // Drop the old static VB chip so the welded normals repack once instead of forcing MUTABLE every frame.
+        NiRenderer::RemoveSkinPartitionRendererData(pSkin->GetSkinPartition());
+    }
+
     BSShaderPPLightingProperty::TangentSpaceData* pTan = 0;
     if (bUpdateTBN)
     {
         if (spPPClone)
         {
+            bool bRelight = !pPP->kLights.IsEmpty() && pGeom->GetParent();
+            ShadowSceneNode* pSSN = bRelight ? BSShaderManager::GetShadowSceneNode(0) : 0;
+            if (pSSN)
+                pSSN->RemoveObject(pGeom->GetParent());
             pGeom->DetachProperty(pPP);
             pGeom->AttachProperty(spPPClone);
             pGeom->UpdateProperties();
             pPP = spPPClone;
+            if (pSSN)
+                pSSN->AddObject(pGeom->GetParent());
         }
         pTan = pPP->GetExtraDataPointers();
         if (!pTan || !pTan->pTangentExtraData || !pTan->pBinormalExtraData)
@@ -2911,9 +3015,14 @@ static void SeamCommitMeshPose(SeamMeshPose& arPose)
 
     if (bUpdateTBN)
         pData->SetAdditionalGeometryData(pPP->CreateRendererSpecificProperty(pGeom));
-    // PackSkinnedGeometryBuffer skips STATIC data once its VB chip is valid.
-    pData->SetConsistency(NiGeometryData::MUTABLE);
+    // Keep STATIC (unless VOLATILE) with KEEP_ALL so VB packs once and clears NORMAL_MASK instead of repacking every frame.
+    if (pData->GetConsistency() != NiGeometryData::VOLATILE)
+        pData->SetConsistency(NiGeometryData::STATIC);
+    pData->AddKeepFlags(NiGeometryData::KEEP_ALL);
     pData->MarkAsChanged(NiGeometryData::NORMAL_MASK);
+    NiRenderer* pRenderer = NiRenderer::GetRenderer();
+    if (pRenderer && pGeom->GetShader())
+        pRenderer->PrecacheGeometry(pGeom, 0, 0, 0);
 }
 }
 #endif
@@ -2925,7 +3034,7 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
     if (!apRef || !BSFaceGenManager::GetFixNormals())
         return;
 #ifdef VIBLIVION
-    NiNode* p3D = (NiNode*)apRef->Get3D();
+    NiNode* p3D = (NiNode*)(apRef == pPlayer ? pPlayer->Get3D(false) : apRef->Get3D());
     if (!p3D)
         return;
     std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
