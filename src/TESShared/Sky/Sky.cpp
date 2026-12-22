@@ -1445,7 +1445,7 @@ void Sky::Update(float afSecondsPassed)
         uiFlags &= ~4;
 #endif
     TESObjectCELL* pInteriorCell = tes ? tes->GetInterior() : 0;
-    Skybox::UpdateForCell(pInteriorCell);
+    Skybox::UpdateForCell(pInteriorCell, spRoot);
     if (eMode == 1 || eMode == 0)
     {
         bool bShowInteriorSkybox = (eMode == 1) && Skybox::IsActiveForCell(pInteriorCell);

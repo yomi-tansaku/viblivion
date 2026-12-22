@@ -17,7 +17,6 @@
 #include "Gamebryo2.0/CORELIBS/NiMain/NiVertexColorProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiZBufferProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiSystem/NiFile.h"
-#include "Oblivion/Misc/Main.h"
 #include "TESShared/BSSimpleList.h"
 #include "TESShared/FileIO/FileFinder.h"
 #include "TESShared/TESFile.h"
@@ -408,7 +407,7 @@ namespace
 
 namespace Skybox
 {
-    void UpdateForCell(TESObjectCELL* apInteriorCell)
+    void UpdateForCell(TESObjectCELL* apInteriorCell, NiNode* apSkyRoot)
     {
         if (!apInteriorCell || !apInteriorCell->GetInterior())
         {
@@ -421,9 +420,7 @@ namespace Skybox
 
         Shutdown();
 
-        // Main::spSkyRoot is protected; Main::SkyRootNode() is its public accessor.
-        NiNode* pSkyRoot = Main::SkyRootNode();
-        if (!pSkyRoot)
+        if (!apSkyRoot)
             return;
 
         s_pLastCheckedCell = apInteriorCell;
@@ -460,7 +457,7 @@ namespace Skybox
         if (!spNode)
             return;
 
-        pSkyRoot->AttachChild(spNode, false);
+        apSkyRoot->AttachChild(spNode, false);
         spNode->UpdateProperties();
         spNode->UpdateEffects();
         spNode->Update(0.0f, true);
