@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "BSShader/BSShaderManager.h"
+#include "BSShader/SkyShaderProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiAlphaProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiColor.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
@@ -133,6 +134,7 @@ namespace
     TESObjectCELL* s_pActiveCell = 0;
     TESForm* s_pCachedMarkerForm = 0;
     NiPointer<NiNode> s_spSkyboxNode = 0;
+    int s_iPosLogCount = 0;
 
     char ToLowerASCII(char ac)
     {
@@ -451,11 +453,16 @@ namespace
             pusIndices[4] = 2;
             pusIndices[5] = 3;
 
+            // SkyShader's vertex declaration expects POSITION, COLOR, and TEXCOORD0.
+            NiColorA* pkColors = new NiColorA[4];
+            for (size_t v = 0; v < 4; ++v)
+                pkColors[v] = NiColorA::WHITE;
+
             NiTriShapeData* pData = new NiTriShapeData(
                 4,
                 pkVertices,
                 0,
-                0,
+                pkColors,
                 pkUVs,
                 1,
                 NiGeometryData::NBT_METHOD_NONE,
@@ -587,13 +594,81 @@ namespace Skybox
             BSShaderManager::BSSM_SHADER_SKY,
             false,
             true);
-        fprintf(stderr, "[Skybox] PrepareObject(BSSM_SHADER_SKY) returned %d\n", bPrepared ? 1 : 0);
+        // SkyShaderProperty defaults to SO_OTHER (8), which sets g_akSkyColors[0] to black.
+        // SO_MOON_SHADOW (7) uses BSSM_SKYBASEPRE only, reads NiTexturingProperty::GetBaseMap(),
+        // skips cloud scrolling / horizon fade / stage-1 blend maps, and passes VertexColor through.
+        UInt32 uiConfiguredFaces = 0;
+        UInt32 uiChildCount = spNode->GetArrayCount();
+        for (UInt32 i = 0; i < uiChildCount; ++i)
+        {
+            NiAVObject* pChild = spNode->GetAt(i);
+            if (!pChild)
+                continue;
+            NiProperty* pProp = pChild->GetProperty(NiProperty::SHADE);
+            if (pProp && pProp->IsKindOf(&SkyShaderProperty::ms_RTTI))
+            {
+                SkyShaderProperty* pSkyProp = static_cast<SkyShaderProperty*>(pProp);
+                pSkyProp->soType = SkyShaderProperty::SO_MOON_SHADOW;
+                pSkyProp->VertexColor = NiColorA::WHITE;
+                pSkyProp->fBlendValue = 0.0f;
+                ++uiConfiguredFaces;
+            }
+        }
+        fprintf(stderr,
+            "[Skybox] PrepareObject(BSSM_SHADER_SKY) returned %d (configured %u/%u SkyShaderProperty faces)\n",
+            bPrepared ? 1 : 0,
+            static_cast<unsigned int>(uiConfiguredFaces),
+            static_cast<unsigned int>(uiChildCount));
         spNode->UpdateProperties();
         spNode->UpdateEffects();
         spNode->Update(0.0f, true);
 
         s_spSkyboxNode = spNode;
         s_pActiveCell = apInteriorCell;
+    }
+
+    void UpdatePosition(const NiPoint3& akCameraPos)
+    {
+        if (!s_spSkyboxNode)
+            return;
+
+        NiPoint3 kLocalPos = akCameraPos;
+        NiNode* pParent = s_spSkyboxNode->GetParent();
+        float fParentX = 0.0f;
+        float fParentY = 0.0f;
+        float fParentZ = 0.0f;
+        if (pParent)
+        {
+            const NiPoint3& kParentPos = pParent->GetWorldTranslate();
+            fParentX = kParentPos.x;
+            fParentY = kParentPos.y;
+            fParentZ = kParentPos.z;
+            kLocalPos.x -= fParentX;
+            kLocalPos.y -= fParentY;
+            kLocalPos.z -= fParentZ;
+        }
+
+        s_spSkyboxNode->SetTranslate(kLocalPos);
+        s_spSkyboxNode->Update(0.0f, true);
+
+        // Log the first two frames per load so frame #1 shows initial parent state
+        // and frame #2 shows steady state after Main::DrawWorld has run.
+        if (s_iPosLogCount < 2)
+        {
+            fprintf(stderr,
+                "[Skybox] Pos #%d: Cam=(%.1f, %.1f, %.1f) Parent=(%.1f, %.1f, %.1f) Local=(%.1f, %.1f, %.1f)\n",
+                s_iPosLogCount + 1,
+                static_cast<double>(akCameraPos.x),
+                static_cast<double>(akCameraPos.y),
+                static_cast<double>(akCameraPos.z),
+                static_cast<double>(fParentX),
+                static_cast<double>(fParentY),
+                static_cast<double>(fParentZ),
+                static_cast<double>(kLocalPos.x),
+                static_cast<double>(kLocalPos.y),
+                static_cast<double>(kLocalPos.z));
+            ++s_iPosLogCount;
+        }
     }
 
     bool IsActiveForCell(TESObjectCELL* apCell)
@@ -612,5 +687,6 @@ namespace Skybox
         }
         s_pActiveCell = 0;
         s_pLastCheckedCell = 0;
+        s_iPosLogCount = 0;
     }
 }
