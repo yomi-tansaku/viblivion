@@ -1677,6 +1677,12 @@ void BSFaceGenManager::InitFaceGenCoord(FaceGenData* apCoord)
     pCoords[2].nrows = 50;
     pCoords[2].ncols = 1;
     pCoords[2].data.resize(50, 0.0f);
+#ifdef VIBLIVION
+    // std::vector::resize only zeroes newly grown elements; clear existing entries too.
+    pCoords[0].setZero();
+    pCoords[1].setZero();
+    pCoords[2].setZero();
+#endif
 }
 
 // Name & args src: OR PDB.
