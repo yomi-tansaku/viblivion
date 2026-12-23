@@ -2106,7 +2106,12 @@ void TESNPC::SetVampirismEffect(float afAmount)
     }
     else
     {
+#ifdef VIBLIVION
+        // If pEyeColor is null, prefer the race's resolved eye form from GetFaceGenData over EyeDefault.dds.
+        pEyes = pEyeColor ? pEyeColor : npcData.pEyes;
+#else
         pEyes = pEyeColor;
+#endif
         SwapEyes(pEyes);
     }
     if (spHeadBiped)
@@ -2115,6 +2120,14 @@ void TESNPC::SetVampirismEffect(float afAmount)
         if (panimdata)
             panimdata->fVampirismEffectAmount = afAmount;
     }
+#ifdef VIBLIVION
+    if (spHeadSkinned)
+    {
+        BSFaceGenAnimationData* panimdata = ((BSFaceGenNiNode*)spHeadSkinned)->GetAnimationData();
+        if (panimdata)
+            panimdata->fVampirismEffectAmount = afAmount;
+    }
+#endif
 }
 
 SInt32 Calc_ActorBaseFatigue(SInt32 aiStrength, SInt32 aiWillpower, SInt32 aiAgility, SInt32 aiEndurance);
@@ -2492,6 +2505,100 @@ BSSimpleList<const char*>* TESNPC::BuildDefaultModelList(bool abArmor, bool abWe
 // FUNCTION PC1.2.1 0x005263B0 XB1.2.1 0x82279710 PC1.2 0x00526360 PC1.1 0x0051A930 PC1.0 0x0051AD40 XB1.0 ?.
 void TESNPC::SwapEyes(TESEyes* apSwapToEyes)
 {
+#ifdef VIBLIVION
+    NiNode* pHeads[2] = {
+        (NiNode*)(BSFaceGenNiNode*)spHeadBiped,
+        (NiNode*)(BSFaceGenNiNode*)spHeadSkinned
+    };
+    bool bLoadedTex = false;
+    NiPointer<NiSourceTexture> sptexBase;
+    for (UInt32 ihead = 0; ihead < 2; ihead++)
+    {
+        NiNode* pHead = pHeads[ihead];
+        if (!pHead || (ihead == 1 && pHead == pHeads[0]))
+            continue;
+        NiPointer<NiTriBasedGeom> spLeftEye;
+        NiPointer<NiTriBasedGeom> spRightEye;
+        UInt32 isizeArray = pHead->GetArrayCount();
+        for (UInt32 ichild = 0; ichild < isizeArray; ichild++)
+        {
+            NiAVObject* pChild = pHead->GetAt(ichild);
+            if (!pChild || !pChild->GetName())
+                continue;
+            if (!strcmp(pChild->GetName(), "FaceGenEyeLeft"))
+                spLeftEye = pChild->IsTriBasedGeom();
+            if (!strcmp(pChild->GetName(), "FaceGenEyeRight"))
+                spRightEye = pChild->IsTriBasedGeom();
+        }
+        if (spLeftEye && spRightEye)
+        {
+            if (!bLoadedTex)
+            {
+                BSStringT<char> filename;
+                if (apSwapToEyes && apSwapToEyes->GetTextureName() && apSwapToEyes->GetTextureNameLength())
+                    filename.SPrintF("Textures\\%s", apSwapToEyes->GetTextureName());
+                else
+                    filename.SPrintF("Textures\\Characters\\Eyes\\EyeDefault.dds");
+                sptexBase = tes->CreateTextureImage(filename.m_data, false, false);
+                bLoadedTex = true;
+            }
+            if (sptexBase)
+            {
+                NiTriBasedGeom* pLeft = spLeftEye;
+                NiTriBasedGeom* pRight = spRightEye;
+                NiPropertyState* pLeftState = ((NiGeometry*)pLeft)->GetPropertyState();
+                NiPropertyState* pRightState = ((NiGeometry*)pRight)->GetPropertyState();
+                if (pLeftState && pRightState)
+                {
+                    BSShaderProperty* pLeftProp = static_cast<BSShaderProperty*>(static_cast<NiProperty*>((*pLeftState)[NiProperty::SHADE]));
+                    bool bLeftPP = pLeftProp && (SInt32)pLeftProp->GetShaderPropertyType() >= 5
+                        && (SInt32)pLeftProp->GetShaderPropertyType() <= 10;
+                    BSShaderPPLightingProperty* pLeftShader = bLeftPP ? (BSShaderPPLightingProperty*)pLeftProp : 0;
+                    BSShaderProperty* pRightProp = static_cast<BSShaderProperty*>(static_cast<NiProperty*>((*pRightState)[NiProperty::SHADE]));
+                    bool bRightPP = pRightProp && (SInt32)pRightProp->GetShaderPropertyType() >= 5
+                        && (SInt32)pRightProp->GetShaderPropertyType() <= 10;
+                    BSShaderPPLightingProperty* pRightShader = bRightPP ? (BSShaderPPLightingProperty*)pRightProp : 0;
+                    if (pLeftShader && pRightShader)
+                    {
+                        pLeftShader->SetDiffuseTexture(0, sptexBase);
+                        pRightShader->SetDiffuseTexture(0, sptexBase);
+                        // Keep the diffuse-alpha flag (0x100) in sync and invalidate cached render passes.
+                        NiTexture::RendererData* pRendererData = sptexBase->GetRendererData();
+                        const NiPixelFormat* pFormat = pRendererData ? pRendererData->GetPixelFormat() : 0;
+                        bool bDiffuseAlpha = false;
+                        if (pFormat)
+                        {
+                            UInt32 eFormat = pFormat->GetFormat();
+                            bDiffuseAlpha = eFormat == 5 || eFormat == 6 || eFormat == 1;
+                        }
+                        pLeftShader->SetFlag(0x100, bDiffuseAlpha && !pLeftShader->GetFlag(BSShaderPPLightingProperty::PPLSP_FLAG_PARALLAX));
+                        pRightShader->SetFlag(0x100, bDiffuseAlpha && !pRightShader->GetFlag(BSShaderPPLightingProperty::PPLSP_FLAG_PARALLAX));
+                        continue;
+                    }
+                }
+                NiTexturingProperty* ptexprop = new NiTexturingProperty;
+                ptexprop->SetBaseTexture(sptexBase);
+                ptexprop->SetBaseClampMode(NiTexturingProperty::WRAP_S_WRAP_T);
+                ptexprop->SetBaseFilterMode(NiTexturingProperty::FILTER_TRILERP);
+                if (BSFaceGenManager::GetUseEyeEnvMapping())
+                    ptexprop->SetApplyMode(NiTexturingProperty::APPLY_REPLACE_AND_ALPHA);
+                if (pLeft->GetProperty(NiProperty::TEXTURING))
+                    pLeft->RemoveProperty(NiProperty::TEXTURING);
+                pLeft->AttachProperty(ptexprop);
+                if (pRight->GetProperty(NiProperty::TEXTURING))
+                    pRight->RemoveProperty(NiProperty::TEXTURING);
+                pRight->AttachProperty(ptexprop);
+            }
+        }
+        NiAVObject* pobj = pHead->GetObjectByName("FaceGenEyeLeft");
+        if (pobj)
+            BSShaderManager::PrepareObject(pobj, 1, 1, 1);
+        pobj = pHead->GetObjectByName("FaceGenEyeRight");
+        if (pobj)
+            BSShaderManager::PrepareObject(pobj, 1, 1, 1);
+        pHead->UpdateProperties();
+    }
+#else
     NiPointer<NiTriBasedGeom> spLeftEye;
     NiPointer<NiTriBasedGeom> spRightEye;
     NiNode* pHead = (NiNode*)(BSFaceGenNiNode*)spHeadBiped;
@@ -2558,6 +2665,7 @@ void TESNPC::SwapEyes(TESEyes* apSwapToEyes)
         if (pobj)
             BSShaderManager::PrepareObject(pobj, 1, 1, 1);
     }
+#endif
 }
 
 // Skeleton paths for races with and without a tail.
@@ -2644,6 +2752,29 @@ void TESNPC::LoadFaceGen(Character* apCharacter)
     if (TESActorBaseData::GetFlagBit(0) != bfemale)
         bchanged = true;
     TESActorBaseData::SetFlag(1, bfemale);
+#ifdef VIBLIVION
+    // Vampirism does not mutate pEyeColor or RaceFaceOffsetCoord, so force a head rebuild
+    // when vampire state is active instead of reusing stale vampire head/eye textures.
+    if (!bchanged)
+    {
+        if (GetActorValue(ActorValue::VAMPIRISM) != 0)
+            bchanged = true;
+        else
+        {
+            BSFaceGenNiNode* pHeads[3] = {
+                (BSFaceGenNiNode*)spHeadBiped,
+                (BSFaceGenNiNode*)spHeadSkinned,
+                apCharacter ? apCharacter->GetFaceNodeBiped(0) : 0
+            };
+            for (UInt32 i = 0; i < 3 && !bchanged; i++)
+            {
+                BSFaceGenAnimationData* pAnim = pHeads[i] ? pHeads[i]->GetAnimationData() : 0;
+                if (pAnim && pAnim->fVampirismEffectAmount > 0.0f)
+                    bchanged = true;
+            }
+        }
+    }
+#endif
     if (!bchanged)
         return;
     SInt32 iVampire = GetActorValue(ActorValue::VAMPIRISM);
