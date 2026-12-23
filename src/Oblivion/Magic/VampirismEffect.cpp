@@ -8,6 +8,7 @@
 #include "TESShared/TESObjectCELL.h"
 #ifdef VIBLIVION
 #include "Gamebryo2.0/CORELIBS/NiAnimation/NiControllerManager.h"
+#include "RenderThread.h"
 #include "TESShared/Animation.h"
 #include "TESShared/FaceGen/BSFaceGenManager.h"
 #include "TESShared/Renderer.h"
@@ -63,6 +64,9 @@ void VampirismEffect::Finish()
             TESObjectCELL* pcell = ptargetActor->GetParentCell();
             if (pcell && (pcell->GetState() == 6 || pcell->GetState() == 3 || pcell->GetState() == 5 || pcell->GetState() == 2))
             {
+#ifdef VIBLIVION
+                RenderThreadTouch(RT_TOUCH_GENERAL);  // the render thread reads the head/eye nodes this mutates and detaches
+#endif
                 static_cast<Character*>(ptargetActor)->ApplyVampirismEffect(0.0f);
 #ifdef VIBLIVION
                 // Rebuild the cured head from the unmodified RaceFaceOffsetCoord so leftover SetAge vertex drift is cleared.
