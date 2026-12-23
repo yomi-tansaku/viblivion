@@ -238,6 +238,14 @@ bool MagicShaderHitEffect::Init()
             reset = true;
         else
             reset = false;
+#ifdef VIBLIVION
+        if (b3rd != b3rdPerson && this->spTexEffectData && this->pEffectData)
+        {
+            NiAVObject* pOldRoot = pPlayer->Get3D(!this->b3rdPerson);
+            if (pOldRoot)
+                this->pEffectData->StopTextureShader(pOldRoot, this->spTexEffectData);
+        }
+#endif
         this->b3rdPerson = b3rd;
     }
     pmembraneRoot = 0;
@@ -345,6 +353,9 @@ bool MagicShaderHitEffect::Init()
             this->spTexEffectData = pEffectData->CreateTextureShaderData(pmembraneRoot, texture);
         }
         pEffectData->StartTextureShader(pmembraneRoot, this->spTexEffectData);
+#ifdef VIBLIVION
+        pEffectData->AnimateTextureEffect(this->spTexEffectData, 0.0f, this->fAlphaTimer, fAge, bFinished);
+#endif
     }
     return this->spParticleProperty || this->spTexEffectData ? true : false;
 }
@@ -355,6 +366,31 @@ bool MagicShaderHitEffect::Update(float afTimeDelta)
 {
     if (!MagicHitEffect::Update(afTimeDelta) || !pTarget || !((TESObjectREFR*)pTarget)->Get3D())
         return false;
+#ifdef VIBLIVION
+    if ((PlayerCharacter*)pTarget == pPlayer && !bWeaponEnchantment && eActiveEffectID != 'RAID')
+    {
+        bool bNow3rd = pPlayer->Get3D(false) && !pPlayer->Get3D(false)->GetAppCulled();
+        if (bNow3rd != b3rdPerson)
+        {
+            NiAVObject* pOldRoot = pPlayer->Get3D(!b3rdPerson);
+            NiAVObject* pNewRoot = pPlayer->Get3D(!bNow3rd);
+            if (pOldRoot && spTexEffectData && pEffectData)
+                pEffectData->StopTextureShader(pOldRoot, spTexEffectData);
+            b3rdPerson = bNow3rd;
+            if (pNewRoot)
+            {
+                if (spTexEffectData && pEffectData)
+                    pEffectData->StartTextureShader(pNewRoot, spTexEffectData);
+                if (spParticleProperty)
+                {
+                    ParticleShaderProperty* pParticleProp = (ParticleShaderProperty*)(NiObject*)spParticleProperty;
+                    pParticleProp->eEmitterType = bNow3rd ? 1 : 0;
+                    pParticleProp->CollectTargets(pNewRoot);
+                }
+            }
+        }
+    }
+#endif
     fAlphaTimer += afTimeDelta;
     bool bdone = bFinished;
     UpdatePosition();

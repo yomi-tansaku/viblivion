@@ -734,12 +734,17 @@ void TESEffectShader::StartTextureShader(NiAVObject* apObject, BSShaderPPLightin
         if (Data.cFlags & SKIN_ONLY)
         {
             NiProperty* pMaterial = apObject->GetProperty(NiProperty::MATERIAL);
+#ifdef VIBLIVION
+            if (!pMaterial || !pMaterial->GetName() || _stricmp(pMaterial->GetName(), "skin"))
+                bApply = false;
+#else
 #if OBLIVION_VERSION < OBLIVION_1_2_0214
             if (strcmp(pMaterial->GetName(), "skin")) // 1.0/1.1 do not null-test the name
 #else
             if (pMaterial->GetName() && strcmp(pMaterial->GetName(), "skin"))
 #endif
                 bApply = false;
+#endif
         }
         if (bApply)
             ((BSShaderPPLightingProperty*)pShader)->SetTextureEffectData(apTexEffectData);
