@@ -2383,11 +2383,18 @@ bool RaceSexMenu::UpdateLimits(bool abOnCreate)
     this->fAge = FLerp(0.0f, 1.0f, 15.0f, 65.0f, fOldAge);
     pTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
     SetSliderValue(pTile, this->fAge);
+#ifdef VIBLIVION
+    // Read back the tile value so XML clamping cannot make SliderRelease trigger a spurious head rebuild.
+    this->fAge = pTile->GetFloat(Tile::eUser0);
+#endif
     float fSexFaceOffset = pnpc->GetSex() == SEX_MALE ? -2.0f : 2.0f;
     float dOldComp = BSFaceGenManager::GetFaceCoordAttribute(&tmpcoord, FANATT_GENDER, FANTYPE_GEO) - fSexFaceOffset;
     fComp = FLerp(0.0f, 1.0f, -2.0f, 2.0f, dOldComp);
     pTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sComplexion.uValue.str));
     SetSliderValue(pTile, this->fComp);
+#ifdef VIBLIVION
+    fComp = pTile->GetFloat(Tile::eUser0);
+#endif
     return true;
 }
 
