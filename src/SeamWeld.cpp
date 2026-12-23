@@ -135,9 +135,16 @@ struct SeamEdgeEntry
     int iNext;
 };
 
+struct SeamMatAccum
+{
+    float m[3][3];
+};
+
 struct SeamScratch
 {
     std::vector<float> vWeightSum;
+    std::vector<UInt32> vFallbackVerts;
+    std::vector<SeamMatAccum> vAccum;
     std::vector<SeamGridEntry> vEntries;
     std::vector<int> vHeads;
     std::vector<int> vHits;
@@ -350,7 +357,7 @@ static bool SeamPointInAnyBox(const NiPoint3& arP, const std::vector<SeamBox>& a
     return false;
 }
 
-static void SeamBuildMeshLinear(SeamMeshPose& arPose)
+static void SeamBuildMeshLinear(SeamMeshPose& arPose, SeamScratch& arScratch)
 {
     if (arPose.vOverlapBoxes.empty())
     {
@@ -365,7 +372,8 @@ static void SeamBuildMeshLinear(SeamMeshPose& arPose)
         return;
     }
 
-    std::vector<UInt32> vFallbackVerts;
+    std::vector<UInt32>& vFallbackVerts = arScratch.vFallbackVerts;
+    vFallbackVerts.clear();
     UInt32 uiWeightedSlots = 0;
     for (UInt32 v = 0; v < uiVerts; v++)
     {
@@ -380,13 +388,10 @@ static void SeamBuildMeshLinear(SeamMeshPose& arPose)
     arPose.vBindLinear.reserve(uiWeightedSlots + vFallbackVerts.size());
     if (uiWeightedSlots > 0)
     {
-        struct SeamMatAccum
-        {
-            float m[3][3];
-        };
         SeamMatAccum kZero;
         memset(kZero.m, 0, sizeof(kZero.m));
-        std::vector<SeamMatAccum> vAccum(uiWeightedSlots, kZero);
+        std::vector<SeamMatAccum>& vAccum = arScratch.vAccum;
+        vAccum.assign(uiWeightedSlots, kZero);
 
         NiSkinInstance* pSkin = arPose.pGeom->GetSkinInstance();
         NiSkinData* pSkinData = pSkin ? pSkin->GetSkinData() : 0;
@@ -677,7 +682,6 @@ static UInt32 SeamCanonicalizeAndBuildEdges(const NiPoint3* apBindVerts, SeamScr
     std::vector<int>& vCanon = arScratch.vCanon;
     std::vector<SeamGridEntry>& vEntries = arScratch.vEntries;
     std::vector<int>& vHeads = arScratch.vHeads;
-    std::vector<int>& vHits = arScratch.vHits;
 
     const size_t uiBuckets = SeamNextPow2(vKeptTris.size() / 2);
     const UInt32 uiMask = (UInt32)(uiBuckets - 1);
@@ -698,15 +702,29 @@ static UInt32 SeamCanonicalizeAndBuildEdges(const NiPoint3* apBindVerts, SeamScr
             vCanon[v] = (int)(uiNextCanon++);
             continue;
         }
+        // Cell size (0.001) is 10x the coincidence radius (0.0001), so a shifted 2x2x2 probe covers all twins.
+        const int bx = (kBP.x * fInvCell - (float)ix < 0.5f) ? (ix - 1) : ix;
+        const int by = (kBP.y * fInvCell - (float)iy < 0.5f) ? (iy - 1) : iy;
+        const int bz = (kBP.z * fInvCell - (float)iz < 0.5f) ? (iz - 1) : iz;
         int iFound = -1;
-        SeamGatherCellHits(vEntries, vHeads, uiMask, kBP, fInvCell, vHits);
-        for (size_t h = 0; h < vHits.size(); h++)
+        for (int dz = 0; dz <= 1 && iFound < 0; dz++)
         {
-            const SeamGridEntry& rE = vEntries[vHits[h]];
-            if ((apBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
+            for (int dy = 0; dy <= 1 && iFound < 0; dy++)
             {
-                iFound = rE.iMesh;
-                break;
+                for (int dx = 0; dx <= 1 && iFound < 0; dx++)
+                {
+                    int nx = bx + dx, ny = by + dy, nz = bz + dz;
+                    for (int e = vHeads[SeamHashCell(nx, ny, nz) & uiMask]; e >= 0; e = vEntries[e].iNext)
+                    {
+                        const SeamGridEntry& rE = vEntries[e];
+                        if (rE.ix == nx && rE.iy == ny && rE.iz == nz &&
+                            (apBindVerts[rE.uiVert] - kBP).SqrLength() <= fCoincSqr)
+                        {
+                            iFound = rE.iMesh;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if (iFound < 0)
@@ -796,7 +814,8 @@ static void SeamBuildMeshBoundary(SeamMeshPose& arPose, SeamScratch& arScratch)
     for (size_t i = 0; i < vKeptTris.size(); i++)
     {
         UInt32 v = vKeptTris[i];
-        if (vCanon[v] >= 0 && vCanonBnd[vCanon[v]] && SeamPointInAnyBox(arPose.vPos[v], arPose.vOverlapBoxes))
+        if (!arPose.vIsBoundary[v] && vCanon[v] >= 0 && vCanonBnd[vCanon[v]] &&
+            SeamPointInAnyBox(arPose.vPos[v], arPose.vOverlapBoxes))
             arPose.vIsBoundary[v] = 1;
     }
 }
@@ -1876,7 +1895,7 @@ static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFo
     {
         for (size_t i = 0; i < aTiers[t].size(); i++)
         {
-            SeamBuildMeshLinear(aTiers[t][i]);
+            SeamBuildMeshLinear(aTiers[t][i], kScratch);
             SeamBuildMeshBoundary(aTiers[t][i], kScratch);
         }
     }
