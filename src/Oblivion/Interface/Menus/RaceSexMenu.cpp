@@ -6,6 +6,7 @@
 #include "BSShader/BSShaderManager.h"
 #include "BSShader/BSShaderProperty.h"
 #ifdef VIBLIVION
+#include <math.h>
 #include "RenderThread.h"
 #endif
 #include "BSShader/Lighting30ShaderProperty.h"
@@ -475,6 +476,40 @@ extern SettingT<GameSettingCollection> sNo;
 #define RACESEX_FOCUS_IS(name) (this->pMenu->GetFloat(Tile::eUser0) == GetMenuPane(BSStringT<char>((name).uValue.str))->GetFloat(Tile::eID))
 // Whether a click id is a tile. Inlined.
 #define RACESEX_CLICK_IS(a, b) ((float)aiID == GetMenuPaneItem(BSStringT<char>((a).uValue.str), BSStringT<char>((b).uValue.str))->GetFloat(Tile::eID))
+#ifdef VIBLIVION
+static bool s_bRaceSexApplyAge = true;
+static bool s_bRaceSexApplyComp = true;
+
+// Apply one FaceGen attribute while keeping the other strictly untouched, even if out of bounds.
+static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTypeE aeType, float afTarget)
+{
+    const float fCur = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, aeAtt, aeType);
+    const float fDelta = afTarget - fCur;
+    if (fDelta > -1e-6f && fDelta < 1e-6f)
+        return;
+    const FanAttribE eOther = (aeAtt == FANATT_AGE) ? FANATT_GENDER : FANATT_AGE;
+    const float fOther = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, eOther, aeType);
+    const float fOtherLo = (eOther == FANATT_AGE) ? 15.0f : -4.0f;
+    const float fOtherHi = (eOther == FANATT_AGE) ? 65.0f : 4.0f;
+    if (fOther >= fOtherLo && fOther <= fOtherHi)
+    {
+        BSFaceGenManager::SetFaceCoordAttribute(&arCoord, aeAtt, aeType, afTarget);
+        return;
+    }
+    // Probe a unit step strictly inside [15, 65] x [-4, 4] so setAttributes cannot clamp the untouched attribute.
+    FaceGenData kBase;
+    FaceGenData kAfter;
+    FaceGenData kStep;
+    BSFaceGenManager::CopyFaceGenCoord(&arCoord, &kBase);
+    BSFaceGenManager::SetFaceCoordAttribute(&kBase, FANATT_AGE, aeType, 40.0f);
+    BSFaceGenManager::SetFaceCoordAttribute(&kBase, FANATT_GENDER, aeType, 0.0f);
+    BSFaceGenManager::CopyFaceGenCoord(&kBase, &kAfter);
+    BSFaceGenManager::SetFaceCoordAttribute(&kAfter, aeAtt, aeType, (aeAtt == FANATT_AGE) ? 41.0f : 1.0f);
+    BSFaceGenManager::OffsetFaceGenCoord(&kBase, &kAfter, &kStep);
+    arCoord[aeType][0] += kStep[aeType][0] * fDelta;
+}
+#endif
+
 // Name src: OR PDB.
 // FUNCTION PC1.2.1 INLINEE XB1.2.1 0x82349920 PC1.2 INLINEE PC1.1 INLINEE PC1.0 INLINEE XB1.0 ?.
 inline void RaceSexMenu::ChangeAge()
@@ -483,7 +518,17 @@ inline void RaceSexMenu::ChangeAge()
     // the Xbox holds off the file cache while the head is rebuilt
     XFileCachePause kPause;
 #endif
+#ifdef VIBLIVION
+    Tile* pAgeTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
+    if (pAgeTile)
+        fAge = pAgeTile->GetFloat(Tile::eUser0);
+    s_bRaceSexApplyAge = true;
+    s_bRaceSexApplyComp = false;
     UpdatePlayerHead(false);
+    s_bRaceSexApplyComp = true;
+#else
+    UpdatePlayerHead(false);
+#endif
     UpdatePlayerBody();
 }
 
@@ -866,6 +911,45 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
     FaceGenData tempcoord;
     FaceGenData destcoord;
     BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)pnpc->GetFormRace()->MeanFaceCoord, (FaceGenData*)pnpc->GetOffsetFaceCoord(), &tempcoord, 0, 0.0f);
+#ifdef VIBLIVION
+    const bool bApplyAge = s_bRaceSexApplyAge;
+    const bool bApplyComp = s_bRaceSexApplyComp;
+    const float fOrigAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
+    if (bApplyAge)
+    {
+        float fvalOldGeo = fOrigAgeGeo;
+        float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
+        float fAge = pme->fAge;
+        float fvalNewGeo = FLerp(15.0f, 65.0f, 0.0f, 1.0f, fAge);
+        float fvalNewTex = fvalOldTex - (fvalOldGeo - fvalNewGeo);
+        fvalNewGeo = min(max(fvalNewGeo, 15.0f), 65.0f);
+        fvalNewTex = min(max(fvalNewTex, 15.0f), 65.0f);
+        RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_GEO, fvalNewGeo);
+        RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_TEX, fvalNewTex);
+    }
+    if (bApplyComp)
+    {
+        float fvalOldGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_GEO) - pnpc->GetSexFaceOffset();
+        float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX) - pnpc->GetSexFaceOffset();
+        float fComp = pme->fComp;
+        float fvalNewGeo = FLerp(-2.0f, 2.0f, 0.0f, 1.0f, fComp);
+        float fvalNewTex = fvalOldTex - (fvalOldGeo - fvalNewGeo);
+        fvalNewGeo = min(max(fvalNewGeo, -2.0f), 2.0f);
+        fvalNewTex = min(max(fvalNewTex, -2.0f), 2.0f);
+        fvalNewGeo = pnpc->GetSexFaceOffset() + fvalNewGeo;
+        fvalNewTex = pnpc->GetSexFaceOffset() + fvalNewTex;
+        RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
+        RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_TEX, fvalNewTex);
+    }
+    // Keep an integer preset age from slipping below floor() due to float noise in the gender basis step.
+    if (!bApplyAge && bApplyComp && fOrigAgeGeo >= 15.0f && fOrigAgeGeo < 65.0f)
+    {
+        const float fAfterAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
+        if (fOrigAgeGeo > fAfterAgeGeo && (fOrigAgeGeo - fAfterAgeGeo) < 1e-3f &&
+            floor((double)fAfterAgeGeo) < floor((double)fOrigAgeGeo))
+            RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_GEO, fOrigAgeGeo + 1e-4f);
+    }
+#else
     float fvalOldGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
     float fAge = pme->fAge;
@@ -886,6 +970,7 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
     fvalNewTex = pnpc->GetSexFaceOffset() + fvalNewTex;
     BSFaceGenManager::SetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
     BSFaceGenManager::SetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX, fvalNewTex);
+#endif
     BSFaceGenManager::InitFaceGenCoord(&destcoord);
     FaceGenData maincoord;
     pnpc->GetFaceCoord(maincoord);
@@ -1987,10 +2072,18 @@ void RaceSexMenu::SliderRelease()
     float fY = RACESEX_ITEM(sMain, sComplexion)->GetFloat(Tile::eUser0);
     if (fX != fAge || fY != fComp)
     {
+#ifdef VIBLIVION
+        s_bRaceSexApplyAge = (fX != fAge);
+        s_bRaceSexApplyComp = (fY != fComp);
+#endif
         this->fAge = fX;
         this->fComp = fY;
         UpdatePlayerHair(false);
         UpdatePlayerHead(true);
+#ifdef VIBLIVION
+        s_bRaceSexApplyAge = true;
+        s_bRaceSexApplyComp = true;
+#endif
         UpdatePlayerBody();
     }
     SInt32 iValue = (SInt32)RACESEX_ITEM(sMain, sEyes)->GetFloat(Tile::eUser0);
