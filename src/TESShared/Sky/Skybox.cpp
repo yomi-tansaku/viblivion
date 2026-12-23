@@ -58,82 +58,48 @@ namespace
     struct SkyboxFaceDef
     {
         const char* pcName;
-        // Corner order: [0] TL, [1] TR, [2] BR, [3] BL when viewed from inside the cube.
-        // Follows Quake 2 st_to_vec / skytexorder {0, 2, 1, 3, 4, 5} mapped to Z-up
-        // (+X East, +Y North, +Z Up) so existing Quake/Source skyboxes stitch seamlessly.
-        float afVerts[4][3];
+        // Signed 1-based axis mapping from face-local { u, v, +1 } into Z-up world space
+        // (+X East, +Y North, +Z Up), matching standard 6-sided skybox orientation.
+        int aiAxis[3];
     };
 
     const SkyboxFaceDef kFaces[6] =
     {
-        // rt (+X plane): axis 0 { 3, -1, 2 }
-        {
-            "rt",
-            {
-                {  kHalfSize,  kHalfSize,  kHalfSize },
-                {  kHalfSize, -kHalfSize,  kHalfSize },
-                {  kHalfSize, -kHalfSize, -kHalfSize },
-                {  kHalfSize,  kHalfSize, -kHalfSize }
-            }
-        },
-        // bk (+Y plane): axis 2 { 1, 3, 2 }
-        {
-            "bk",
-            {
-                { -kHalfSize,  kHalfSize,  kHalfSize },
-                {  kHalfSize,  kHalfSize,  kHalfSize },
-                {  kHalfSize,  kHalfSize, -kHalfSize },
-                { -kHalfSize,  kHalfSize, -kHalfSize }
-            }
-        },
-        // lf (-X plane): axis 1 { -3, 1, 2 }
-        {
-            "lf",
-            {
-                { -kHalfSize, -kHalfSize,  kHalfSize },
-                { -kHalfSize,  kHalfSize,  kHalfSize },
-                { -kHalfSize,  kHalfSize, -kHalfSize },
-                { -kHalfSize, -kHalfSize, -kHalfSize }
-            }
-        },
-        // ft (-Y plane): axis 3 { -1, -3, 2 }
-        {
-            "ft",
-            {
-                {  kHalfSize, -kHalfSize,  kHalfSize },
-                { -kHalfSize, -kHalfSize,  kHalfSize },
-                { -kHalfSize, -kHalfSize, -kHalfSize },
-                {  kHalfSize, -kHalfSize, -kHalfSize }
-            }
-        },
-        // up (+Z plane): axis 4 { -2, -1, 3 }
-        {
-            "up",
-            {
-                { -kHalfSize,  kHalfSize,  kHalfSize },
-                { -kHalfSize, -kHalfSize,  kHalfSize },
-                {  kHalfSize, -kHalfSize,  kHalfSize },
-                {  kHalfSize,  kHalfSize,  kHalfSize }
-            }
-        },
-        // dn (-Z plane): axis 5 { 2, -1, -3 }
-        {
-            "dn",
-            {
-                {  kHalfSize,  kHalfSize, -kHalfSize },
-                {  kHalfSize, -kHalfSize, -kHalfSize },
-                { -kHalfSize, -kHalfSize, -kHalfSize },
-                { -kHalfSize,  kHalfSize, -kHalfSize }
-            }
-        }
+        { "rt", {  3, -1,  2 } }, // +X
+        { "bk", {  1,  3,  2 } }, // +Y
+        { "lf", { -3,  1,  2 } }, // -X
+        { "ft", { -1, -3,  2 } }, // -Y
+        { "up", { -2, -1,  3 } }, // +Z
+        { "dn", {  2, -1, -3 } }  // -Z
+    };
+
+    // Corner signs in [0] TL, [1] TR, [2] BR, [3] BL order as viewed from inside the cube.
+    const float kFaceCorners[4][2] =
+    {
+        { -1.0f,  1.0f },
+        {  1.0f,  1.0f },
+        {  1.0f, -1.0f },
+        { -1.0f, -1.0f }
     };
 
     const char kMarkerEditorID[] = "SkyboxMarker";
+
+    // Bounded LRU cache of loaded face textures so revisiting rooms skips disk I/O and decoding.
+    const size_t kMaxCachedSkyboxes = 4;
+
+    struct SkyboxTextureCacheEntry
+    {
+        char acName[kPathBufSize];
+        NiPointer<NiSourceTexture> aspTextures[6];
+        UInt32 uiLastUse;
+    };
 
     TESObjectCELL* s_pLastCheckedCell = 0;
     TESObjectCELL* s_pActiveCell = 0;
     TESForm* s_pMarkerForm = 0;
     NiPointer<NiNode> s_spSkyboxNode = 0;
+    SkyboxTextureCacheEntry s_akTextureCache[kMaxCachedSkyboxes];
+    UInt32 s_uiCacheClock = 0;
 
     char ToLowerASCII(char ac)
     {
@@ -246,21 +212,109 @@ namespace
         return bFound;
     }
 
-    NiPointer<NiSourceTexture> LoadFaceTexture(const char* apName, const char* apFace)
+    SkyboxTextureCacheEntry* FindCachedEntry(const char* apName)
+    {
+        for (size_t i = 0; i < kMaxCachedSkyboxes; ++i)
+        {
+            if (s_akTextureCache[i].acName[0] && EqualsCI(s_akTextureCache[i].acName, apName))
+            {
+                s_akTextureCache[i].uiLastUse = ++s_uiCacheClock;
+                return &s_akTextureCache[i];
+            }
+        }
+        return 0;
+    }
+
+    void StoreCachedEntry(const char* apName, const NiPointer<NiSourceTexture> (&aaspTextures)[6])
+    {
+        int iWritten = 0;
+        SkyboxTextureCacheEntry* pSlot = 0;
+
+        for (size_t i = 0; i < kMaxCachedSkyboxes; ++i)
+        {
+            if (s_akTextureCache[i].acName[0] && EqualsCI(s_akTextureCache[i].acName, apName))
+            {
+                pSlot = &s_akTextureCache[i];
+                break;
+            }
+        }
+
+        if (!pSlot)
+        {
+            for (size_t i = 0; i < kMaxCachedSkyboxes; ++i)
+            {
+                if (!s_akTextureCache[i].acName[0])
+                {
+                    pSlot = &s_akTextureCache[i];
+                    break;
+                }
+            }
+        }
+
+        if (!pSlot)
+        {
+            pSlot = &s_akTextureCache[0];
+            for (size_t i = 1; i < kMaxCachedSkyboxes; ++i)
+            {
+                if (s_akTextureCache[i].uiLastUse < pSlot->uiLastUse)
+                    pSlot = &s_akTextureCache[i];
+            }
+        }
+
+        iWritten = snprintf(pSlot->acName, sizeof(pSlot->acName), "%s", apName);
+        if (iWritten < 0 || static_cast<size_t>(iWritten) >= sizeof(pSlot->acName))
+        {
+            pSlot->acName[0] = '\0';
+            for (size_t i = 0; i < 6; ++i)
+                pSlot->aspTextures[i] = 0;
+            pSlot->uiLastUse = 0;
+            return;
+        }
+
+        for (size_t i = 0; i < 6; ++i)
+            pSlot->aspTextures[i] = aaspTextures[i];
+        pSlot->uiLastUse = ++s_uiCacheClock;
+    }
+
+    void DeactivateActiveNode()
+    {
+        if (s_spSkyboxNode)
+        {
+            NiNode* pParent = s_spSkyboxNode->GetParent();
+            if (pParent)
+                pParent->DetachChild(s_spSkyboxNode);
+            s_spSkyboxNode = 0;
+        }
+        s_pActiveCell = 0;
+        s_pLastCheckedCell = 0;
+    }
+
+    NiPointer<NiSourceTexture> LoadFaceTexture(const char* apName, const char* apFace, int& riPreferredExt)
     {
         if (!FileFinder::pFinder || !apName || !apFace)
             return 0;
 
         char acPath[kPathBufSize];
-        for (size_t i = 0; i < kExtensionCount; ++i)
+        for (size_t uiStep = 0; uiStep < kExtensionCount; ++uiStep)
         {
+            // Try the previously matched extension first so .tga/.bmp sets avoid repeated misses.
+            size_t uiExtIndex = uiStep;
+            if (riPreferredExt >= 0)
+            {
+                const size_t uiPref = static_cast<size_t>(riPreferredExt);
+                if (uiStep == 0)
+                    uiExtIndex = uiPref;
+                else if (uiStep <= uiPref)
+                    uiExtIndex = uiStep - 1;
+            }
+
             int iWritten = snprintf(
                 acPath,
                 sizeof(acPath),
                 "Textures\\Skyboxes\\%s\\%s%s",
                 apName,
                 apFace,
-                kExtensions[i]);
+                kExtensions[uiExtIndex]);
 
             if (iWritten < 0 || static_cast<size_t>(iWritten) >= sizeof(acPath))
                 continue;
@@ -271,7 +325,10 @@ namespace
                 NiPointer<NiSourceTexture> spTexture =
                     NiSourceTexture::Create(acPath, kPrefs, true);
                 if (spTexture)
+                {
+                    riPreferredExt = static_cast<int>(uiExtIndex);
                     return spTexture;
+                }
             }
         }
 
@@ -280,13 +337,19 @@ namespace
 
     NiPointer<NiNode> BuildSkyboxNode(const char* apName)
     {
+        SkyboxTextureCacheEntry* pCached = FindCachedEntry(apName);
+        NiPointer<NiSourceTexture> aspLoadedTextures[6];
+        int iPreferredExt = -1;
         NiPointer<NiNode> spRoot = 0;
         size_t uiLoadedFaces = 0;
 
         for (size_t i = 0; i < 6; ++i)
         {
             const SkyboxFaceDef& kFace = kFaces[i];
-            NiPointer<NiSourceTexture> spTexture = LoadFaceTexture(apName, kFace.pcName);
+            NiPointer<NiSourceTexture> spTexture = pCached
+                ? pCached->aspTextures[i]
+                : LoadFaceTexture(apName, kFace.pcName, iPreferredExt);
+            aspLoadedTextures[i] = spTexture;
             if (!spTexture)
                 continue;
 
@@ -331,9 +394,21 @@ namespace
             NiPoint3* pkVertices = new NiPoint3[4];
             for (size_t v = 0; v < 4; ++v)
             {
-                pkVertices[v].x = kFace.afVerts[v][0];
-                pkVertices[v].y = kFace.afVerts[v][1];
-                pkVertices[v].z = kFace.afVerts[v][2];
+                const float afBasis[3] =
+                {
+                    kFaceCorners[v][0] * kHalfSize,
+                    kFaceCorners[v][1] * kHalfSize,
+                    kHalfSize
+                };
+                float afOut[3];
+                for (size_t c = 0; c < 3; ++c)
+                {
+                    const int iAxis = kFace.aiAxis[c];
+                    afOut[c] = (iAxis < 0) ? -afBasis[-iAxis - 1] : afBasis[iAxis - 1];
+                }
+                pkVertices[v].x = afOut[0];
+                pkVertices[v].y = afOut[1];
+                pkVertices[v].z = afOut[2];
             }
 
             // OpenGL top-down UVs: (0,0) top-left, (1,1) bottom-right.
@@ -385,6 +460,9 @@ namespace
 
         if (uiLoadedFaces == 0)
             return 0;
+
+        if (!pCached)
+            StoreCachedEntry(apName, aspLoadedTextures);
 
         return spRoot;
     }
@@ -444,14 +522,14 @@ namespace Skybox
     {
         if (!apInteriorCell || !apInteriorCell->GetInterior())
         {
-            Shutdown();
+            DeactivateActiveNode();
             return;
         }
 
         if (apInteriorCell == s_pLastCheckedCell)
             return;
 
-        Shutdown();
+        DeactivateActiveNode();
 
         if (!apSkyRoot)
             return;
@@ -529,14 +607,14 @@ namespace Skybox
 
     void Shutdown()
     {
-        if (s_spSkyboxNode)
+        DeactivateActiveNode();
+        for (size_t i = 0; i < kMaxCachedSkyboxes; ++i)
         {
-            NiNode* pParent = s_spSkyboxNode->GetParent();
-            if (pParent)
-                pParent->DetachChild(s_spSkyboxNode);
-            s_spSkyboxNode = 0;
+            s_akTextureCache[i].acName[0] = '\0';
+            for (size_t f = 0; f < 6; ++f)
+                s_akTextureCache[i].aspTextures[f] = 0;
+            s_akTextureCache[i].uiLastUse = 0;
         }
-        s_pActiveCell = 0;
-        s_pLastCheckedCell = 0;
+        s_uiCacheClock = 0;
     }
 }

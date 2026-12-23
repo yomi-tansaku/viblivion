@@ -1446,18 +1446,19 @@ void Sky::Update(float afSecondsPassed)
 #endif
     auto SetVanillaSkyCulled = [this](bool abCulled)
     {
-        if (pAtmosphere && pAtmosphere->GetRoot())
-            pAtmosphere->GetRoot()->SetAppCulled(abCulled);
-        if (pClouds && pClouds->GetRoot())
-            pClouds->GetRoot()->SetAppCulled(abCulled);
-        if (pSun && pSun->GetSunBaseNode())
-            pSun->GetSunBaseNode()->SetAppCulled(abCulled);
-        if (pSun && pSun->GetSunGlareNode())
-            pSun->GetSunGlareNode()->SetAppCulled(abCulled);
-        if (spMoonsRoot)
-            spMoonsRoot->SetAppCulled(abCulled);
-        if (pStars && pStars->GetRoot())
-            pStars->GetRoot()->SetAppCulled(abCulled);
+        NiAVObject* apObjects[] = {
+            pAtmosphere ? static_cast<NiAVObject*>(pAtmosphere->GetRoot()) : 0,
+            pClouds ? static_cast<NiAVObject*>(pClouds->GetRoot()) : 0,
+            pSun ? static_cast<NiAVObject*>(pSun->GetSunBaseNode()) : 0,
+            pSun ? static_cast<NiAVObject*>(pSun->GetSunGlareNode()) : 0,
+            static_cast<NiAVObject*>(spMoonsRoot),
+            pStars ? static_cast<NiAVObject*>(pStars->GetRoot()) : 0
+        };
+        for (NiAVObject* pObj : apObjects)
+        {
+            if (pObj)
+                pObj->SetAppCulled(abCulled);
+        }
     };
     TESObjectCELL* pInteriorCell = (tes && eMode == SM_INTERIOR) ? tes->GetInterior() : 0;
     Skybox::UpdateForCell(pInteriorCell, spRoot);
