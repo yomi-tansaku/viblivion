@@ -35,6 +35,9 @@ void VampirismEffect::Start()
         Actor* ptargetActor = this->pTarget->GetTargetAsActor();
         if (ptargetActor)
         {
+#ifdef VIBLIVION
+            FaceGenDebugScope fgScope((ptargetActor == pPlayer) ? dynamic_cast<TESNPC*>(ptargetActor->GetActorBase(false)) : 0, "VampirismEffect::Start", fMagnitude);
+#endif
 #if OBLIVION_VERSION >= OBLIVION_1_1_425
             if (ptargetActor == pPlayer)
 #endif
@@ -57,6 +60,9 @@ void VampirismEffect::Finish()
         Actor* ptargetActor = this->pTarget->GetTargetAsActor();
         if (ptargetActor)
         {
+#ifdef VIBLIVION
+            FaceGenDebugScope fgScope((ptargetActor == pPlayer) ? dynamic_cast<TESNPC*>(ptargetActor->GetActorBase(false)) : 0, "VampirismEffect::Finish", fMagnitude);
+#endif
 #if OBLIVION_VERSION >= OBLIVION_1_1_425
             if (ptargetActor == pPlayer)
 #endif
@@ -132,6 +138,9 @@ void VampirismEffect::InitLoadGame(Actor* apActor)
     Character* pcharacter = dynamic_cast<Character*>(apActor);
     if (pcharacter)
     {
+#ifdef VIBLIVION
+        FaceGenDebugScope fgScope((apActor == pPlayer) ? dynamic_cast<TESNPC*>(apActor->GetActorBase(false)) : 0, "VampirismEffect::InitLoadGame", fMagnitude);
+#endif
         if (pcharacter->GetCurrentAIProcess() && pcharacter->GetCurrentAIProcess()->Get3DUpdateFlag())
         {
             if (pcharacter->Get3D())

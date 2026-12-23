@@ -293,6 +293,10 @@ public:
     // Name src: OR PDB.
     // FUNCTION PC1.2.1 INLINEE XB1.2.1 ? PC1.2 INLINEE PC1.1 INLINEE PC1.0 INLINEE XB1.0 ?.
     TESEyes* GetEyeColor() const { return pEyeColor; }
+#ifdef VIBLIVION
+    friend struct FgDebugAccess;
+    static float FgReadVampAnim(BSFaceGenNiNode* apHead);
+#endif
 };
 
 // Name src: OR PDB.
@@ -311,5 +315,33 @@ inline bool TESNPC::GetAllowCorpseCheck()
 }
 
 extern const char* sexName[2];
+
+#ifdef VIBLIVION
+// Opt-in FaceGen/vampirism precision & vertex diff logger (set VIBLIVION_FACEGEN_DEBUG=1).
+bool FaceGenDebug_Enabled();
+bool FaceGenDebug_Enter(TESNPC* apNpc, const char* apTag, float afArg);
+void FaceGenDebug_Leave(TESNPC* apNpc, const char* apTag, float afArg);
+void FaceGenDebug_Note(const char* apTag, const char* apDetail);
+void FaceGenDebug_RecordAgeOp(float afOldGeo, float afOldTex, SInt32 aiArgAge, float afRawNewTex, float afClampedGeo, float afClampedTex);
+void FaceGenDebug_RecordAgeTrunc(float afBaseAge, float afTargetAge, SInt32 aiTruncAge);
+struct FaceGenDebugScope
+{
+    TESNPC* pNpc;
+    const char* pTag;
+    float fArg;
+    bool bActive;
+    FaceGenDebugScope(TESNPC* apNpc, const char* apTag, float afArg)
+        : pNpc(apNpc), pTag(apTag), fArg(afArg), bActive(false)
+    {
+        if (FaceGenDebug_Enabled())
+            bActive = FaceGenDebug_Enter(pNpc, pTag, fArg);
+    }
+    ~FaceGenDebugScope()
+    {
+        if (bActive)
+            FaceGenDebug_Leave(pNpc, pTag, fArg);
+    }
+};
+#endif
 
 #endif

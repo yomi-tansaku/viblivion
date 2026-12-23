@@ -28,6 +28,12 @@
 #include <ctype.h>
 #include "RHI/D3DXMath.h"
 #include <float.h>
+#ifdef VIBLIVION
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#endif
 #include "Gamebryo2.0/CORELIBS/NiAnimation/NiControllerManager.h"
 #include "Gamebryo2.0/CORELIBS/NiAnimation/NiControllerSequence.h"
 #include "Gamebryo2.0/CORELIBS/NiAnimation/NiInterpolator.h"
@@ -1532,10 +1538,697 @@ void TESNPC::RandomizeFaceCoord(bool abLockAge, bool abLockComplexion, bool abLo
     }
 }
 
+#ifdef VIBLIVION
+// Opt-in FaceGen/vampirism precision & vertex diff logger (enable with VIBLIVION_FACEGEN_DEBUG=1).
+struct FgDebugMatrix
+{
+    UInt32 uiRows;
+    UInt32 uiCols;
+    float* pData;
+};
+
+struct FgDebugMesh
+{
+    char acName[64];
+    UInt16 usVerts;
+    unsigned long long uiHash;
+    float* pXYZ;
+};
+
+struct FgDebugSnapshot
+{
+    bool bValid;
+    SInt32 iVampirism;
+    float fVampAnimBiped;
+    float fVampAnimSkinned;
+    float fAgeGeo;
+    float fAgeTex;
+    UInt32 uiRaceID;
+    UInt32 uiEyeFormID;
+    UInt32 uiResolvedEyeID;
+    bool bHasBipedHead;
+    bool bHasSkinnedHead;
+    char acEyeTexBiped[2][260];
+    char acEyeTexSkinned[2][260];
+    FgDebugMatrix aRace[2][2];
+    FgDebugMatrix aVamp[2][2];
+    UInt32 uiMeshCount[2];
+    FgDebugMesh aMeshes[2][16];
+};
+
+static int s_iFgDebugEnabled = -1;
+static FILE* s_pFgDebugLog = 0;
+static bool s_bFgHasBaseline = false;
+static FgDebugSnapshot s_kFgBaseline;
+static bool s_bFgSawVampire = false;
+static bool s_bFgSawAgeClampGeo = false;
+static bool s_bFgSawAgeClampTex = false;
+static bool s_bFgSawAgeTrunc = false;
+static char s_acFgLastAgeNote[256];
+static char s_acFgLastRaceMutator[64];
+static char s_acFgLastVertMutator[64];
+static FgDebugSnapshot s_akFgStack[8];
+static int s_iFgStackDepth = 0;
+
+bool FaceGenDebug_Enabled()
+{
+    if (s_iFgDebugEnabled < 0)
+    {
+        const char* pEnv = getenv("VIBLIVION_FACEGEN_DEBUG");
+        s_iFgDebugEnabled = (pEnv && pEnv[0] && strcmp(pEnv, "0") != 0) ? 1 : 0;
+    }
+    return s_iFgDebugEnabled == 1;
+}
+
+static void FgDebugWrite(const char* apFmt, ...)
+{
+    char acBuf[1024];
+    va_list args;
+    va_start(args, apFmt);
+    vsnprintf(acBuf, sizeof(acBuf), apFmt, args);
+    va_end(args);
+    acBuf[sizeof(acBuf) - 1] = '\0';
+    fprintf(stderr, "%s\n", acBuf);
+    if (!s_pFgDebugLog)
+        s_pFgDebugLog = fopen("FaceGenDebug.log", "a");
+    if (s_pFgDebugLog)
+    {
+        fprintf(s_pFgDebugLog, "%s\n", acBuf);
+        fflush(s_pFgDebugLog);
+    }
+}
+
+static void FgDebugFree(FgDebugSnapshot* apSnap)
+{
+    if (!apSnap)
+        return;
+    for (UInt32 i = 0; i < 2; i++)
+    {
+        for (UInt32 j = 0; j < 2; j++)
+        {
+            if (apSnap->aRace[i][j].pData)
+                free(apSnap->aRace[i][j].pData);
+            if (apSnap->aVamp[i][j].pData)
+                free(apSnap->aVamp[i][j].pData);
+        }
+        for (UInt32 m = 0; m < 16; m++)
+        {
+            if (apSnap->aMeshes[i][m].pXYZ)
+                free(apSnap->aMeshes[i][m].pXYZ);
+        }
+    }
+    memset(apSnap, 0, sizeof(*apSnap));
+}
+
+static void FgDebugCopy(FgDebugSnapshot* apDst, const FgDebugSnapshot* apSrc)
+{
+    FgDebugFree(apDst);
+    if (!apSrc || !apSrc->bValid)
+        return;
+    *apDst = *apSrc;
+    for (UInt32 i = 0; i < 2; i++)
+    {
+        for (UInt32 j = 0; j < 2; j++)
+        {
+            apDst->aRace[i][j].pData = 0;
+            apDst->aVamp[i][j].pData = 0;
+            UInt32 uiRaceCount = apSrc->aRace[i][j].uiRows * apSrc->aRace[i][j].uiCols;
+            if (uiRaceCount && apSrc->aRace[i][j].pData)
+            {
+                apDst->aRace[i][j].pData = (float*)malloc(uiRaceCount * sizeof(float));
+                if (apDst->aRace[i][j].pData)
+                    memcpy(apDst->aRace[i][j].pData, apSrc->aRace[i][j].pData, uiRaceCount * sizeof(float));
+            }
+            UInt32 uiVampCount = apSrc->aVamp[i][j].uiRows * apSrc->aVamp[i][j].uiCols;
+            if (uiVampCount && apSrc->aVamp[i][j].pData)
+            {
+                apDst->aVamp[i][j].pData = (float*)malloc(uiVampCount * sizeof(float));
+                if (apDst->aVamp[i][j].pData)
+                    memcpy(apDst->aVamp[i][j].pData, apSrc->aVamp[i][j].pData, uiVampCount * sizeof(float));
+            }
+        }
+        for (UInt32 m = 0; m < 16; m++)
+        {
+            apDst->aMeshes[i][m].pXYZ = 0;
+            if (apSrc->aMeshes[i][m].usVerts && apSrc->aMeshes[i][m].pXYZ)
+            {
+                size_t uiBytes = (size_t)apSrc->aMeshes[i][m].usVerts * 3u * sizeof(float);
+                apDst->aMeshes[i][m].pXYZ = (float*)malloc(uiBytes);
+                if (apDst->aMeshes[i][m].pXYZ)
+                    memcpy(apDst->aMeshes[i][m].pXYZ, apSrc->aMeshes[i][m].pXYZ, uiBytes);
+            }
+        }
+    }
+}
+
+static void FgDebugReadEyeTex(NiTriBasedGeom* apEye, char acOut[260])
+{
+    acOut[0] = '\0';
+    if (!apEye)
+    {
+        strncpy(acOut, "<missing>", 259);
+        return;
+    }
+    NiTexture* pTex = 0;
+    NiPropertyState* pState = ((NiGeometry*)apEye)->GetPropertyState();
+    if (pState)
+    {
+        BSShaderProperty* pShade = static_cast<BSShaderProperty*>(static_cast<NiProperty*>((*pState)[NiProperty::SHADE]));
+        if (pShade && (SInt32)pShade->GetShaderPropertyType() >= 5 && (SInt32)pShade->GetShaderPropertyType() <= 10)
+            pTex = ((BSShaderPPLightingProperty*)pShade)->GetDiffuseTexture(0);
+    }
+    if (!pTex)
+    {
+        NiTexturingProperty* pTexProp = (NiTexturingProperty*)apEye->GetProperty(NiProperty::TEXTURING);
+        if (pTexProp)
+            pTex = pTexProp->GetBaseTexture();
+    }
+    if (!pTex)
+    {
+        strncpy(acOut, "<null>", 259);
+        return;
+    }
+    NiSourceTexture* pSrc = pTex->IsKindOf(&NiSourceTexture::ms_RTTI) ? (NiSourceTexture*)pTex : 0;
+    const char* pName = pSrc ? pSrc->GetFilename() : 0;
+    if (!pName || !pName[0])
+        pName = pTex->GetName();
+    strncpy(acOut, (pName && pName[0]) ? pName : "<unnamed>", 259);
+    acOut[259] = '\0';
+}
+
+static void FgDebugCaptureHead(NiNode* apHead, UInt32 auiSlot, FgDebugSnapshot* apOut, char acEyeTex[2][260])
+{
+    acEyeTex[0][0] = '\0';
+    acEyeTex[1][0] = '\0';
+    if (!apHead)
+        return;
+    UInt32 uiArrayCount = apHead->GetArrayCount();
+    NiTriBasedGeom* pLeftEye = 0;
+    NiTriBasedGeom* pRightEye = 0;
+    for (UInt32 c = 0; c < uiArrayCount; c++)
+    {
+        NiAVObject* pChild = apHead->GetAt(c);
+        if (!pChild)
+            continue;
+        NiTriBasedGeom* pTri = pChild->IsTriBasedGeom();
+        if (!pTri)
+            continue;
+        const char* pName = pTri->GetName() ? pTri->GetName() : "<unnamed>";
+        if (!strcmp(pName, "FaceGenEyeLeft"))
+            pLeftEye = pTri;
+        else if (!strcmp(pName, "FaceGenEyeRight"))
+            pRightEye = pTri;
+        if (apOut->uiMeshCount[auiSlot] < 16 && ((NiGeometry*)pTri)->GetModelData())
+        {
+            UInt16 usVerts = ((NiGeometry*)pTri)->GetVertexCount();
+            NiPoint3* pVerts = ((NiGeometry*)pTri)->GetVertices();
+            if (usVerts && pVerts)
+            {
+                FgDebugMesh* pDst = &apOut->aMeshes[auiSlot][apOut->uiMeshCount[auiSlot]++];
+                strncpy(pDst->acName, pName, sizeof(pDst->acName) - 1);
+                pDst->acName[sizeof(pDst->acName) - 1] = '\0';
+                pDst->usVerts = usVerts;
+                pDst->pXYZ = (float*)malloc((size_t)usVerts * 3u * sizeof(float));
+                unsigned long long uiHash = 14695981039346656037ULL;
+                if (pDst->pXYZ)
+                {
+                    for (UInt32 v = 0; v < usVerts; v++)
+                    {
+                        float afPos[3] = { pVerts[v].x, pVerts[v].y, pVerts[v].z };
+                        pDst->pXYZ[v * 3 + 0] = afPos[0];
+                        pDst->pXYZ[v * 3 + 1] = afPos[1];
+                        pDst->pXYZ[v * 3 + 2] = afPos[2];
+                        const unsigned char* pBytes = (const unsigned char*)afPos;
+                        for (UInt32 b = 0; b < sizeof(afPos); b++)
+                        {
+                            uiHash ^= (unsigned long long)pBytes[b];
+                            uiHash *= 1099511628211ULL;
+                        }
+                    }
+                }
+                pDst->uiHash = uiHash;
+            }
+        }
+    }
+    FgDebugReadEyeTex(pLeftEye, acEyeTex[0]);
+    FgDebugReadEyeTex(pRightEye, acEyeTex[1]);
+}
+
+float TESNPC::FgReadVampAnim(BSFaceGenNiNode* apHead)
+{
+    BSFaceGenAnimationData* pAnim = apHead ? apHead->GetAnimationData() : 0;
+    return pAnim ? pAnim->fVampirismEffectAmount : -1.0f;
+}
+
+struct FgDebugAccess
+{
+    static bool IsPlayerNpc(TESNPC* apNpc)
+    {
+        return apNpc && pPlayer && apNpc == dynamic_cast<TESNPC*>(pPlayer->GetActorBase(false));
+    }
+
+    static void CopyMatrix(const FR2MatrixVTC<float>& arSrc, FgDebugMatrix* apDst)
+    {
+        apDst->uiRows = arSrc.numRows();
+        apDst->uiCols = arSrc.numCols();
+        apDst->pData = 0;
+        UInt32 uiTotal = apDst->uiRows * apDst->uiCols;
+        if (!uiTotal)
+            return;
+        apDst->pData = (float*)malloc(uiTotal * sizeof(float));
+        if (!apDst->pData)
+            return;
+        for (UInt32 r = 0; r < apDst->uiRows; r++)
+            for (UInt32 c = 0; c < apDst->uiCols; c++)
+                apDst->pData[r * apDst->uiCols + c] = arSrc[r][c];
+    }
+
+    static void Capture(TESNPC* apNpc, FgDebugSnapshot* apOut)
+    {
+        memset(apOut, 0, sizeof(*apOut));
+        apOut->bValid = true;
+        apOut->iVampirism = apNpc->GetActorValue(ActorValue::VAMPIRISM);
+        apOut->fVampAnimBiped = -1.0f;
+        apOut->fVampAnimSkinned = -1.0f;
+        apOut->uiRaceID = apNpc->GetFormRace() ? apNpc->GetFormRace()->GetFormID() : 0;
+        apOut->uiEyeFormID = apNpc->pEyeColor ? apNpc->pEyeColor->GetFormID() : 0;
+        if (apNpc->GetFormRace())
+        {
+            FaceGenData tempCoord;
+            apNpc->GetFaceCoord(tempCoord);
+            apOut->fAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempCoord, FANATT_AGE, FANTYPE_GEO);
+            apOut->fAgeTex = BSFaceGenManager::GetFaceCoordAttribute(&tempCoord, FANATT_AGE, FANTYPE_TEX);
+            FaceGenNpcData npcData;
+            apNpc->GetFormRace()->GetFaceGenData(apNpc, npcData);
+            apOut->uiResolvedEyeID = npcData.pEyes ? npcData.pEyes->GetFormID() : 0;
+        }
+        for (UInt32 i = 0; i < 2; i++)
+        {
+            for (UInt32 j = 0; j < 2; j++)
+            {
+                CopyMatrix(apNpc->RaceFaceOffsetCoord[i][j], &apOut->aRace[i][j]);
+                CopyMatrix(apNpc->VampireFaceOffsetCoord[i][j], &apOut->aVamp[i][j]);
+            }
+        }
+        BSFaceGenNiNode* pBiped = apNpc->spHeadBiped;
+        BSFaceGenNiNode* pSkinned = apNpc->spHeadSkinned;
+        apOut->bHasBipedHead = (pBiped != 0);
+        apOut->bHasSkinnedHead = (pSkinned != 0);
+        apOut->fVampAnimBiped = TESNPC::FgReadVampAnim(pBiped);
+        apOut->fVampAnimSkinned = TESNPC::FgReadVampAnim(pSkinned);
+        FgDebugCaptureHead((NiNode*)pBiped, 0, apOut, apOut->acEyeTexBiped);
+        FgDebugCaptureHead((NiNode*)pSkinned, 1, apOut, apOut->acEyeTexSkinned);
+    }
+};
+
+struct FgDiffSummary
+{
+    UInt32 uiRaceChanged;
+    float fRaceMaxDelta;
+    UInt32 uiVampChanged;
+    float fVampMaxDelta;
+    UInt32 uiVertChanged;
+    UInt32 uiVertCountMismatch;
+    float fVertMaxDelta;
+    bool bEyeMismatch;
+    bool bVampAnimStale;
+};
+
+static const char* FgClassifyDelta(float afMaxDelta, UInt32 auiChanged)
+{
+    if (!auiChanged)
+        return "EXACT";
+    if (afMaxDelta <= 1e-6f)
+        return "ROUNDING_NOISE(<=1e-6)";
+    if (afMaxDelta <= 1e-3f)
+        return "DRIFT(<=1e-3)";
+    return "MUTATED(>1e-3)";
+}
+
+static bool FgFloatDiff(float afA, float afB, float* apAbsDelta)
+{
+    bool bNanA = (afA != afA);
+    bool bNanB = (afB != afB);
+    if (bNanA || bNanB)
+    {
+        *apAbsDelta = 0.0f;
+        return bNanA != bNanB;
+    }
+    if (afA == afB)
+    {
+        *apAbsDelta = 0.0f;
+        return false;
+    }
+    *apAbsDelta = fabsf(afB - afA);
+    return true;
+}
+
+static void FgDiffMatrices(const char* apPrefix, const char* apMatName,
+    const FgDebugMatrix aFrom[2][2], const FgDebugMatrix aTo[2][2],
+    UInt32* apTotalChanged, float* apMaxDelta)
+{
+    static const char* s_apType[2] = { "GEO", "TEX" };
+    static const char* s_apSymm[2] = { "SYM", "ASYM" };
+    for (UInt32 i = 0; i < 2; i++)
+    {
+        for (UInt32 j = 0; j < 2; j++)
+        {
+            const FgDebugMatrix* pA = &aFrom[i][j];
+            const FgDebugMatrix* pB = &aTo[i][j];
+            if (pA->uiRows != pB->uiRows || pA->uiCols != pB->uiCols)
+            {
+                FgDebugWrite("[FGDBG]   %s %s[%s][%s]: SHAPE_MISMATCH (%ux%u -> %ux%u)",
+                    apPrefix, apMatName, s_apType[i], s_apSymm[j],
+                    pA->uiRows, pA->uiCols, pB->uiRows, pB->uiCols);
+                (*apTotalChanged)++;
+                if (*apMaxDelta < 999.0f)
+                    *apMaxDelta = 999.0f;
+                continue;
+            }
+            UInt32 uiTotal = pA->uiRows * pA->uiCols;
+            if (!uiTotal || !pA->pData || !pB->pData)
+                continue;
+            UInt32 uiChanged = 0;
+            float fMax = 0.0f;
+            UInt32 uiWorstR = 0;
+            UInt32 uiWorstC = 0;
+            float fWorstOld = 0.0f;
+            float fWorstNew = 0.0f;
+            bool bSawNan = false;
+            for (UInt32 r = 0; r < pA->uiRows; r++)
+            {
+                for (UInt32 c = 0; c < pA->uiCols; c++)
+                {
+                    float fA = pA->pData[r * pA->uiCols + c];
+                    float fB = pB->pData[r * pA->uiCols + c];
+                    float fAbs = 0.0f;
+                    if (FgFloatDiff(fA, fB, &fAbs))
+                    {
+                        uiChanged++;
+                        if ((fA != fA) || (fB != fB))
+                            bSawNan = true;
+                        if (fAbs > fMax || uiChanged == 1)
+                        {
+                            fMax = fAbs;
+                            uiWorstR = r;
+                            uiWorstC = c;
+                            fWorstOld = fA;
+                            fWorstNew = fB;
+                        }
+                    }
+                }
+            }
+            if (uiChanged)
+            {
+                *apTotalChanged += uiChanged;
+                if (fMax > *apMaxDelta)
+                    *apMaxDelta = fMax;
+                FgDebugWrite("[FGDBG]   %s %s[%s][%s]: %u/%u floats changed, max|d|=%.9g%s worst[%u][%u] %.9g -> %.9g",
+                    apPrefix, apMatName, s_apType[i], s_apSymm[j],
+                    uiChanged, uiTotal, fMax, bSawNan ? " (NaN)" : "",
+                    uiWorstR, uiWorstC, fWorstOld, fWorstNew);
+            }
+        }
+    }
+}
+
+static FgDiffSummary FgDebugDiff(const char* apPrefix, const FgDebugSnapshot* apFrom, const FgDebugSnapshot* apTo,
+    bool abTrackCauses, const char* apCauseTag)
+{
+    FgDiffSummary kOut;
+    memset(&kOut, 0, sizeof(kOut));
+    FgDiffMatrices(apPrefix, "RaceFaceOffsetCoord", apFrom->aRace, apTo->aRace, &kOut.uiRaceChanged, &kOut.fRaceMaxDelta);
+    FgDiffMatrices(apPrefix, "VampireFaceOffsetCoord", apFrom->aVamp, apTo->aVamp, &kOut.uiVampChanged, &kOut.fVampMaxDelta);
+    float fAbs = 0.0f;
+    if (FgFloatDiff(apFrom->fAgeGeo, apTo->fAgeGeo, &fAbs) || FgFloatDiff(apFrom->fAgeTex, apTo->fAgeTex, &fAbs))
+    {
+        FgDebugWrite("[FGDBG]   %s age: geo %.9g -> %.9g, tex %.9g -> %.9g",
+            apPrefix, apFrom->fAgeGeo, apTo->fAgeGeo, apFrom->fAgeTex, apTo->fAgeTex);
+    }
+    if (apFrom->iVampirism != apTo->iVampirism || apFrom->fVampAnimBiped != apTo->fVampAnimBiped || apFrom->fVampAnimSkinned != apTo->fVampAnimSkinned)
+    {
+        FgDebugWrite("[FGDBG]   %s vamp: AV %d -> %d, animBiped %.3f -> %.3f, animSkinned %.3f -> %.3f",
+            apPrefix, apFrom->iVampirism, apTo->iVampirism,
+            apFrom->fVampAnimBiped, apTo->fVampAnimBiped,
+            apFrom->fVampAnimSkinned, apTo->fVampAnimSkinned);
+    }
+    if (apTo->fVampAnimBiped > 0.0f || apTo->fVampAnimSkinned > 0.0f)
+        kOut.bVampAnimStale = true;
+    if (apFrom->uiEyeFormID != apTo->uiEyeFormID || apFrom->uiResolvedEyeID != apTo->uiResolvedEyeID)
+    {
+        kOut.bEyeMismatch = true;
+        FgDebugWrite("[FGDBG]   %s eyeForm: pEyeColor %08X -> %08X, resolved %08X -> %08X",
+            apPrefix, apFrom->uiEyeFormID, apTo->uiEyeFormID, apFrom->uiResolvedEyeID, apTo->uiResolvedEyeID);
+    }
+    for (UInt32 e = 0; e < 2; e++)
+    {
+        if (strcmp(apFrom->acEyeTexBiped[e], apTo->acEyeTexBiped[e]) != 0)
+        {
+            kOut.bEyeMismatch = true;
+            FgDebugWrite("[FGDBG]   %s eyeTex[biped][%s]: '%s' -> '%s'",
+                apPrefix, e == 0 ? "L" : "R", apFrom->acEyeTexBiped[e], apTo->acEyeTexBiped[e]);
+        }
+        if (strcmp(apFrom->acEyeTexSkinned[e], apTo->acEyeTexSkinned[e]) != 0)
+        {
+            kOut.bEyeMismatch = true;
+            FgDebugWrite("[FGDBG]   %s eyeTex[skinned][%s]: '%s' -> '%s'",
+                apPrefix, e == 0 ? "L" : "R", apFrom->acEyeTexSkinned[e], apTo->acEyeTexSkinned[e]);
+        }
+    }
+    static const char* s_apHeadNames[2] = { "biped", "skinned" };
+    for (UInt32 h = 0; h < 2; h++)
+    {
+        for (UInt32 mA = 0; mA < apFrom->uiMeshCount[h]; mA++)
+        {
+            const FgDebugMesh* pA = &apFrom->aMeshes[h][mA];
+            const FgDebugMesh* pB = 0;
+            for (UInt32 mB = 0; mB < apTo->uiMeshCount[h]; mB++)
+            {
+                if (!strcmp(pA->acName, apTo->aMeshes[h][mB].acName))
+                {
+                    pB = &apTo->aMeshes[h][mB];
+                    break;
+                }
+            }
+            if (!pB)
+            {
+                FgDebugWrite("[FGDBG]   %s mesh[%s]['%s']: MISSING in target (was %u verts)",
+                    apPrefix, s_apHeadNames[h], pA->acName, pA->usVerts);
+                continue;
+            }
+            if (pA->usVerts != pB->usVerts)
+            {
+                kOut.uiVertCountMismatch++;
+                FgDebugWrite("[FGDBG]   %s mesh[%s]['%s']: VERT_COUNT_MISMATCH %u -> %u",
+                    apPrefix, s_apHeadNames[h], pA->acName, pA->usVerts, pB->usVerts);
+                continue;
+            }
+            if (pA->uiHash == pB->uiHash)
+                continue;
+            if (!pA->pXYZ || !pB->pXYZ)
+                continue;
+            UInt32 uiVertDiff = 0;
+            float fMaxDist = 0.0f;
+            UInt32 uiWorstV = 0;
+            float afWorstD[3] = { 0.0f, 0.0f, 0.0f };
+            for (UInt32 v = 0; v < pA->usVerts; v++)
+            {
+                float dx = pB->pXYZ[v * 3 + 0] - pA->pXYZ[v * 3 + 0];
+                float dy = pB->pXYZ[v * 3 + 1] - pA->pXYZ[v * 3 + 1];
+                float dz = pB->pXYZ[v * 3 + 2] - pA->pXYZ[v * 3 + 2];
+                if (dx != 0.0f || dy != 0.0f || dz != 0.0f)
+                {
+                    float fDist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    uiVertDiff++;
+                    if (fDist > fMaxDist || uiVertDiff == 1)
+                    {
+                        fMaxDist = fDist;
+                        uiWorstV = v;
+                        afWorstD[0] = dx;
+                        afWorstD[1] = dy;
+                        afWorstD[2] = dz;
+                    }
+                }
+            }
+            if (uiVertDiff)
+            {
+                kOut.uiVertChanged += uiVertDiff;
+                if (fMaxDist > kOut.fVertMaxDelta)
+                    kOut.fVertMaxDelta = fMaxDist;
+                FgDebugWrite("[FGDBG]   %s mesh[%s]['%s']: %u/%u verts moved, max|d|=%.9g worst[%u] d=(%.9g,%.9g,%.9g)",
+                    apPrefix, s_apHeadNames[h], pA->acName, uiVertDiff, pA->usVerts,
+                    fMaxDist, uiWorstV, afWorstD[0], afWorstD[1], afWorstD[2]);
+            }
+        }
+    }
+    if (abTrackCauses && apCauseTag)
+    {
+        if (kOut.uiRaceChanged)
+        {
+            strncpy(s_acFgLastRaceMutator, apCauseTag, sizeof(s_acFgLastRaceMutator) - 1);
+            s_acFgLastRaceMutator[sizeof(s_acFgLastRaceMutator) - 1] = '\0';
+        }
+        if (kOut.uiVertChanged || kOut.uiVertCountMismatch)
+        {
+            strncpy(s_acFgLastVertMutator, apCauseTag, sizeof(s_acFgLastVertMutator) - 1);
+            s_acFgLastVertMutator[sizeof(s_acFgLastVertMutator) - 1] = '\0';
+        }
+    }
+    return kOut;
+}
+
+static void FgDebugLogCycleVerdict(const char* apTag, const FgDebugSnapshot* apBase, const FgDebugSnapshot* apCur)
+{
+    FgDebugWrite("[FGDBG] === CYCLE COMPLETE: BASELINE vs %s ===", apTag);
+    FgDiffSummary kDiff = FgDebugDiff("vsBase", apBase, apCur, false, 0);
+    FgDebugWrite("[FGDBG]   SUMMARY: RACE_COORD=%s (n=%u max=%.9g) VERTICES=%s (n=%u mismatch=%u max=%.9g) EYES=%s VAMP_ANIM=%s",
+        FgClassifyDelta(kDiff.fRaceMaxDelta, kDiff.uiRaceChanged), kDiff.uiRaceChanged, kDiff.fRaceMaxDelta,
+        kDiff.uiVertCountMismatch ? "COUNT_MISMATCH" : FgClassifyDelta(kDiff.fVertMaxDelta, kDiff.uiVertChanged),
+        kDiff.uiVertChanged, kDiff.uiVertCountMismatch, kDiff.fVertMaxDelta,
+        kDiff.bEyeMismatch ? "MISMATCH" : "EXACT",
+        kDiff.bVampAnimStale ? "STALE(>0)" : "OK(0)");
+    if (kDiff.uiRaceChanged)
+    {
+        FgDebugWrite("[FGDBG]   CAUSE(RACE_COORD): last mutator=%s clampGeo=%d clampTex=%d trunc=%d lastAge=(%s)",
+            s_acFgLastRaceMutator[0] ? s_acFgLastRaceMutator : "<unknown>",
+            (int)s_bFgSawAgeClampGeo, (int)s_bFgSawAgeClampTex, (int)s_bFgSawAgeTrunc,
+            s_acFgLastAgeNote[0] ? s_acFgLastAgeNote : "none");
+    }
+    else if (kDiff.uiVertChanged || kDiff.uiVertCountMismatch)
+    {
+        FgDebugWrite("[FGDBG]   CAUSE(VERTICES): RaceFaceOffsetCoord stayed bit-exact, live mesh drifted (last mutator=%s) — stale vertices or missed head rebuild",
+            s_acFgLastVertMutator[0] ? s_acFgLastVertMutator : "<unknown>");
+    }
+    if (kDiff.bEyeMismatch)
+        FgDebugWrite("[FGDBG]   CAUSE(EYES): eye form or diffuse/base texture differs from baseline");
+    if (kDiff.bVampAnimStale)
+        FgDebugWrite("[FGDBG]   CAUSE(VAMP_ANIM): non-zero fVampirismEffectAmount remained on head node");
+    if (!kDiff.uiRaceChanged && !kDiff.uiVertChanged && !kDiff.uiVertCountMismatch && !kDiff.bEyeMismatch && !kDiff.bVampAnimStale)
+        FgDebugWrite("[FGDBG]   RESULT: PASS (EXACT)");
+    else if (kDiff.fRaceMaxDelta <= 1e-6f && kDiff.fVertMaxDelta <= 1e-6f && !kDiff.uiVertCountMismatch && !kDiff.bEyeMismatch && !kDiff.bVampAnimStale)
+        FgDebugWrite("[FGDBG]   RESULT: PASS (ROUNDING_NOISE <=1e-6)");
+    else
+        FgDebugWrite("[FGDBG]   RESULT: DRIFT_DETECTED");
+    s_bFgSawVampire = false;
+    s_bFgSawAgeClampGeo = false;
+    s_bFgSawAgeClampTex = false;
+    s_bFgSawAgeTrunc = false;
+    s_acFgLastAgeNote[0] = '\0';
+    s_acFgLastRaceMutator[0] = '\0';
+    s_acFgLastVertMutator[0] = '\0';
+}
+
+bool FaceGenDebug_Enter(TESNPC* apNpc, const char* apTag, float afArg)
+{
+    if (!FaceGenDebug_Enabled() || !FgDebugAccess::IsPlayerNpc(apNpc) || s_iFgStackDepth >= 8)
+        return false;
+    FgDebugSnapshot* pSnap = &s_akFgStack[s_iFgStackDepth];
+    FgDebugAccess::Capture(apNpc, pSnap);
+    if (pSnap->iVampirism != 0 || pSnap->fVampAnimBiped > 0.0f || pSnap->fVampAnimSkinned > 0.0f)
+        s_bFgSawVampire = true;
+    FgDebugWrite("[FGDBG] >>> %s(%.3f) depth=%d vampAV=%d anim=(%.2f,%.2f) age=(%.6g,%.6g) eye=%08X/%08X heads=(%d,%d) eyeTexB=('%s','%s')",
+        apTag, afArg, s_iFgStackDepth, pSnap->iVampirism,
+        pSnap->fVampAnimBiped, pSnap->fVampAnimSkinned,
+        pSnap->fAgeGeo, pSnap->fAgeTex,
+        pSnap->uiEyeFormID, pSnap->uiResolvedEyeID,
+        (int)pSnap->bHasBipedHead, (int)pSnap->bHasSkinnedHead,
+        pSnap->acEyeTexBiped[0], pSnap->acEyeTexBiped[1]);
+    s_iFgStackDepth++;
+    return true;
+}
+
+void FaceGenDebug_Leave(TESNPC* apNpc, const char* apTag, float afArg)
+{
+    if (s_iFgStackDepth <= 0)
+        return;
+    s_iFgStackDepth--;
+    FgDebugSnapshot kBefore = s_akFgStack[s_iFgStackDepth];
+    memset(&s_akFgStack[s_iFgStackDepth], 0, sizeof(s_akFgStack[s_iFgStackDepth]));
+    FgDebugSnapshot kAfter;
+    FgDebugAccess::Capture(apNpc, &kAfter);
+    if (kAfter.iVampirism != 0 || kAfter.fVampAnimBiped > 0.0f || kAfter.fVampAnimSkinned > 0.0f)
+        s_bFgSawVampire = true;
+    FgDebugWrite("[FGDBG] <<< %s(%.3f) depth=%d vampAV=%d anim=(%.2f,%.2f) age=(%.6g,%.6g) eye=%08X/%08X heads=(%d,%d) eyeTexB=('%s','%s')",
+        apTag, afArg, s_iFgStackDepth, kAfter.iVampirism,
+        kAfter.fVampAnimBiped, kAfter.fVampAnimSkinned,
+        kAfter.fAgeGeo, kAfter.fAgeTex,
+        kAfter.uiEyeFormID, kAfter.uiResolvedEyeID,
+        (int)kAfter.bHasBipedHead, (int)kAfter.bHasSkinnedHead,
+        kAfter.acEyeTexBiped[0], kAfter.acEyeTexBiped[1]);
+    FgDebugDiff(apTag, &kBefore, &kAfter, true, apTag);
+    if (s_iFgStackDepth == 0)
+    {
+        if (kAfter.iVampirism == 0 && !s_bFgSawVampire)
+        {
+            if (!s_bFgHasBaseline)
+            {
+                FgDebugCopy(&s_kFgBaseline, &kAfter);
+                s_bFgHasBaseline = true;
+                FgDebugWrite("[FGDBG] === BASELINE CAPTURED (%s) ===", apTag);
+            }
+            else if (!strcmp(apTag, "LoadFaceGen") && kBefore.iVampirism == 0)
+            {
+                FgDebugDiff("prevBase->newSave", &s_kFgBaseline, &kAfter, false, 0);
+                FgDebugCopy(&s_kFgBaseline, &kAfter);
+                FgDebugWrite("[FGDBG] === BASELINE UPDATED (%s) ===", apTag);
+            }
+        }
+        else if (kAfter.iVampirism == 0 && s_bFgSawVampire && s_bFgHasBaseline)
+        {
+            FgDebugLogCycleVerdict(apTag, &s_kFgBaseline, &kAfter);
+        }
+        else if (kAfter.iVampirism != 0 && !s_bFgHasBaseline)
+        {
+            FgDebugWrite("[FGDBG] (saw vampire state before any non-vampire baseline)");
+        }
+    }
+    FgDebugFree(&kBefore);
+    FgDebugFree(&kAfter);
+}
+
+void FaceGenDebug_Note(const char* apTag, const char* apDetail)
+{
+    if (FaceGenDebug_Enabled())
+        FgDebugWrite("[FGDBG]   NOTE %s: %s", apTag, apDetail);
+}
+
+void FaceGenDebug_RecordAgeOp(float afOldGeo, float afOldTex, SInt32 aiArgAge, float afRawNewTex, float afClampedGeo, float afClampedTex)
+{
+    if (!FaceGenDebug_Enabled() || s_iFgStackDepth <= 0)
+        return;
+    bool bClampGeo = ((float)aiArgAge != afClampedGeo);
+    bool bClampTex = (afRawNewTex != afClampedTex);
+    if (bClampGeo)
+        s_bFgSawAgeClampGeo = true;
+    if (bClampTex)
+        s_bFgSawAgeClampTex = true;
+    snprintf(s_acFgLastAgeNote, sizeof(s_acFgLastAgeNote),
+        "old=(%.6g,%.6g) arg=%d rawTex=%.6g clamped=(%.6g,%.6g)%s%s",
+        afOldGeo, afOldTex, (int)aiArgAge, afRawNewTex, afClampedGeo, afClampedTex,
+        bClampGeo ? " CLAMP_GEO" : "", bClampTex ? " CLAMP_TEX" : "");
+    s_acFgLastAgeNote[sizeof(s_acFgLastAgeNote) - 1] = '\0';
+    FgDebugWrite("[FGDBG]   SetAge math: %s", s_acFgLastAgeNote);
+}
+
+void FaceGenDebug_RecordAgeTrunc(float afBaseAge, float afTargetAge, SInt32 aiTruncAge)
+{
+    if (!FaceGenDebug_Enabled() || s_iFgStackDepth <= 0)
+        return;
+    float fLoss = afTargetAge - (float)aiTruncAge;
+    if (fabsf(fLoss) > 1e-6f)
+        s_bFgSawAgeTrunc = true;
+    FgDebugWrite("[FGDBG]   SetAge cast: baseAge=%.6g target=%.6g trunc=%d loss=%.6g",
+        afBaseAge, afTargetAge, (int)aiTruncAge, fLoss);
+}
+#endif
+
 // Name & args src: OR PDB.
 // FUNCTION PC1.2.1 0x00527860 XB1.2.1 0x82279C68 PC1.2 0x00527590 PC1.1 0x0051D5F0 PC1.0 0x0051DA10 XB1.0 ?.
 void TESNPC::SetAge(SInt32 aiAge)
 {
+#ifdef VIBLIVION
+    FaceGenDebugScope fgScope(this, "SetAge", (float)aiAge);
+#endif
     FaceGenData maincoord;
     FaceGenData destcoord;
     BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)GetFormRace()->MeanFaceCoord, GetOffsetFaceCoord(), &maincoord, 0, 0.0f);
@@ -1543,8 +2236,14 @@ void TESNPC::SetAge(SInt32 aiAge)
     float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&maincoord, FANATT_AGE, FANTYPE_TEX);
     float fvalNewGeo = (float)aiAge;
     float fvalNewTex = fvalOldTex - (fvalOldGeo - fvalNewGeo);
+#ifdef VIBLIVION
+    float fvalRawNewTex = fvalNewTex;
+#endif
     fvalNewGeo = min(max(fvalNewGeo, 15.0f), 65.0f);
     fvalNewTex = min(max(fvalNewTex, 15.0f), 65.0f);
+#ifdef VIBLIVION
+    FaceGenDebug_RecordAgeOp(fvalOldGeo, fvalOldTex, aiAge, fvalRawNewTex, fvalNewGeo, fvalNewTex);
+#endif
     BSFaceGenManager::SetFaceCoordAttribute(&maincoord, FANATT_AGE, FANTYPE_GEO, fvalNewGeo);
     BSFaceGenManager::SetFaceCoordAttribute(&maincoord, FANATT_AGE, FANTYPE_TEX, fvalNewTex);
     BSFaceGenManager::InitFaceGenCoord(&destcoord);
@@ -2061,6 +2760,9 @@ void TESNPC::InitWorn(TESObjectREFR* apRef, BipedAnim* apBipedAnim)
 // FUNCTION PC1.2.1 0x00529530 XB1.2.1 0x8227A278 PC1.2 0x00529260 PC1.1 0x0051D9A0 PC1.0 0x0051DDC0 XB1.0 ?.
 void TESNPC::SetVampirismEffect(float afAmount)
 {
+#ifdef VIBLIVION
+    FaceGenDebugScope fgScope(this, "SetVampirismEffect", afAmount);
+#endif
     if (!pVampireRace)
         return;
     FaceGenData* pVampire = (FaceGenData*)pVampireRace->MeanFaceCoord;
@@ -2082,7 +2784,10 @@ void TESNPC::SetVampirismEffect(float afAmount)
         FaceGenData tempcoord;
         GetFaceCoord(tempcoord);
         float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
-        SetAge((SInt32)((afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+        float fTargetAge = (afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge;
+        SInt32 iTargetAge = (SInt32)fTargetAge;
+        FaceGenDebug_RecordAgeTrunc(fAge, fTargetAge, iTargetAge);
+        SetAge(iTargetAge);
     }
 #else
     FaceGenData tempcoord;
@@ -2105,7 +2810,10 @@ void TESNPC::SetVampirismEffect(float afAmount)
         FaceGenData tempcoord;
         GetFaceCoord(tempcoord);
         float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
-        SetAge((SInt32)(afAmount / 100.0f * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+        float fTargetAge = afAmount / 100.0f * TESNPC::iVampirismAgeOffset.uValue.i + fAge;
+        SInt32 iTargetAge = (SInt32)fTargetAge;
+        FaceGenDebug_RecordAgeTrunc(fAge, fTargetAge, iTargetAge);
+        SetAge(iTargetAge);
     }
 #else
     FaceGenData tempcoord;
@@ -2707,6 +3415,9 @@ class BSFaceGenNiNode;
 // FUNCTION PC1.2.1 0x00528D90 XB1.2.1 0x82278A68 PC1.2 0x00528AC0 PC1.1 0x0051CF50 PC1.0 0x0051D370 XB1.0 ?.
 void TESNPC::LoadFaceGen(Character* apCharacter)
 {
+#ifdef VIBLIVION
+    FaceGenDebugScope fgScope(this, "LoadFaceGen", (float)GetActorValue(ActorValue::VAMPIRISM));
+#endif
     bool bchanged = false;
     for (UInt32 i = 0; i < 2; i++)
     {
@@ -2800,7 +3511,15 @@ void TESNPC::LoadFaceGen(Character* apCharacter)
     }
 #endif
     if (!bchanged)
+    {
+#ifdef VIBLIVION
+        FaceGenDebug_Note("LoadFaceGen", "bchanged=0 (early return)");
+#endif
         return;
+    }
+#ifdef VIBLIVION
+    FaceGenDebug_Note("LoadFaceGen", "bchanged=1 (rebuilding head)");
+#endif
     SInt32 iVampire = GetActorValue(ActorValue::VAMPIRISM);
     SetActorValue(ActorValue::VAMPIRISM, 0);
     Character* pCharacter = (Character*)apCharacter;
