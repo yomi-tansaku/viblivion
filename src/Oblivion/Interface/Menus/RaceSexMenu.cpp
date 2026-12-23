@@ -850,7 +850,12 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
     FaceGenData maincoord;
     pnpc->GetFaceCoord(maincoord);
     BSFaceGenManager::OffsetFaceGenCoord(&maincoord, &tempcoord, &destcoord);
+#ifdef VIBLIVION
+    // Compute offset directly from MeanFaceCoord to avoid (temp - (mean + offset)) + offset float drift.
+    BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pnpc->GetFormRace()->MeanFaceCoord, &tempcoord, (FaceGenData*)pnpc->GetOffsetFaceCoord());
+#else
     BSFaceGenManager::MergeFaceGenCoord(&destcoord, (FaceGenData*)pnpc->GetOffsetFaceCoord(), (FaceGenData*)pnpc->GetOffsetFaceCoord(), 0, 0.0f);
+#endif
     NiNode* pFace = (NiNode*)pPlayer->GetFaceNodeBiped(0);
     for (SInt32 iPass = 2; iPass; --iPass)
     {
@@ -1896,8 +1901,14 @@ void RaceSexMenu::SliderRelease()
     float fRed = RACESEX_ITEM(sHair, sRed)->GetFloat(Tile::eUser0);
     float fGreen = RACESEX_ITEM(sHair, sGreen)->GetFloat(Tile::eUser0);
     float fBlue = RACESEX_ITEM(sHair, sBlue)->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+    // Round slider floats to nearest byte so float round-trip error does not falsely trigger ChangeHairColor.
+    UInt32 uiColor = ((((UInt8)(SInt32)(fBlue * 255.0f + 0.5f) << 8) | (UInt8)(SInt32)(fGreen * 255.0f + 0.5f)) << 8)
+        | (UInt8)(SInt32)(fRed * 255.0f + 0.5f);
+#else
     UInt32 uiColor = ((((UInt8)(SInt32)(fBlue * 255.0f) << 8) | (UInt8)(SInt32)(fGreen * 255.0f)) << 8)
         | (UInt8)(SInt32)(fRed * 255.0f);
+#endif
     if (uiColor != pNPC->GetHairColor())
         ChangeHairColor(true);
     if (RACESEX_ITEM(sHair, sLength)->GetFloat(Tile::eUser0) != pNPC->GetHairLength())
@@ -1983,7 +1994,12 @@ void RaceSexMenu::OnFaceSliderChange(SInt32 apChangedSlider)
     FaceGenData kParams;
     pNPC->GetFaceCoord(kParams);
     BSFaceGenManager::OffsetFaceGenCoord(&kParams, &kData, &kResult);
+#ifdef VIBLIVION
+    // Compute offset directly from MeanFaceCoord to avoid (target - (mean + offset)) + offset float drift.
+    BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->MeanFaceCoord, &kData, (FaceGenData*)pNPC->GetOffsetFaceCoord());
+#else
     BSFaceGenManager::MergeFaceGenCoord(&kResult, (FaceGenData*)pNPC->GetOffsetFaceCoord(), (FaceGenData*)pNPC->GetOffsetFaceCoord(), 0, 0.0f);
+#endif
     if (pMenuItems[apChangedSlider]->GetFloat(Tile::eUser8) == 0.0f)
     {
         NiNode* pFace = (NiNode*)pPlayer->GetFaceNodeBiped(0);
@@ -2719,7 +2735,11 @@ Tile* RaceSexMenu::Create(bool abFirstTime)
             float fcolorR = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
             float fcolorG = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
             float fcolorB = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+            UInt32 icolor = ((((UInt8)(SInt32)(fcolorB * 255.0f + 0.5f) << 8) | (UInt8)(SInt32)(fcolorG * 255.0f + 0.5f)) << 8) | (UInt8)(SInt32)(fcolorR * 255.0f + 0.5f);
+#else
             UInt32 icolor = ((((UInt8)(SInt32)(fcolorB * 255.0f) << 8) | (UInt8)(SInt32)(fcolorG * 255.0f)) << 8) | (UInt8)(SInt32)(fcolorR * 255.0f);
+#endif
             for (SInt32 ii = 0; ii < 0x10; ii++)
             {
                 if (icolor == pme->uiHairColor[ii])
@@ -2727,7 +2747,13 @@ Tile* RaceSexMenu::Create(bool abFirstTime)
                         BSStringT<char>(sColor.uValue.str)), (float)ii);
             }
         }
+#ifdef VIBLIVION
+        // Skip UpdatePlayerHead(false) on open so reopening chargen does not clamp or re-project untouched faces.
+        if (pPlayer->GetFaceNodeBiped(0) && pPlayer->GetFaceNodeSkinned(0) && pPlayer->GetCurrentAIProcess())
+            pPlayer->GetCurrentAIProcess()->ClearFaceAnimationData();
+#else
         RaceSexMenu::UpdatePlayerHead(false);
+#endif
         if (Interface::IsMenuIDVisible(Interface::eMessageMenu, 0))
             ptile->Set(Tile::eVisible, 1.0f);
         else
