@@ -2074,10 +2074,22 @@ void TESNPC::SetVampirismEffect(float afAmount)
         float fNew = (float)((fvalue - fMin) * fScale + fMin);
         BSFaceGenManager::SetFaceCoordValue((FaceGenData*)VampireFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i, fNew);
     }
+#ifdef VIBLIVION
+    // Only apply the vampire age offset while vampirism is active so curing/reverting (afAmount == 0)
+    // never truncates, clamps, or re-projects the base RaceFaceOffsetCoord.
+    if (afAmount > 0.0f && GetActorValue(ActorValue::VAMPIRISM) != 0)
+    {
+        FaceGenData tempcoord;
+        GetFaceCoord(tempcoord);
+        float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
+        SetAge((SInt32)((afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+    }
+#else
     FaceGenData tempcoord;
     GetFaceCoord(tempcoord);
     float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     SetAge((SInt32)((afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+#endif
 #else
     double fScale = (afAmount - fMin) / (100.0f - fMin);
     for (SInt32 i = 0; i < 31; i++)
@@ -2085,10 +2097,22 @@ void TESNPC::SetVampirismEffect(float afAmount)
         float fvalue = BSFaceGenManager::GetFaceCoordValue(pVampire, FANTYPE_TEX, FANSYMM_SYMM, i);
         BSFaceGenManager::SetFaceCoordValue((FaceGenData*)VampireFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i, (float)((fvalue - fMin) * fScale + fMin));
     }
+#ifdef VIBLIVION
+    // Only apply the vampire age offset while vampirism is active so curing/reverting (afAmount == 0)
+    // never truncates, clamps, or re-projects the base RaceFaceOffsetCoord.
+    if (afAmount > 0.0f && GetActorValue(ActorValue::VAMPIRISM) != 0)
+    {
+        FaceGenData tempcoord;
+        GetFaceCoord(tempcoord);
+        float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
+        SetAge((SInt32)(afAmount / 100.0f * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+    }
+#else
     FaceGenData tempcoord;
     GetFaceCoord(tempcoord);
     float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     SetAge((SInt32)(afAmount / 100.0f * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
+#endif
 #endif
     FaceGenNpcData npcData;
     GetFormRace()->GetFaceGenData(this, npcData);

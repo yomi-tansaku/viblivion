@@ -6,6 +6,15 @@
 #include "Oblivion/Magic/MagicTarget.h"
 #include "Oblivion/Magic/VampirismEffect.h"
 #include "TESShared/TESObjectCELL.h"
+#ifdef VIBLIVION
+#include "Gamebryo2.0/CORELIBS/NiAnimation/NiControllerManager.h"
+#include "TESShared/Animation.h"
+#include "TESShared/FaceGen/BSFaceGenManager.h"
+#include "TESShared/Renderer.h"
+#include "TESShared/TESNPC.h"
+#include "TESShared/TESRace.h"
+void RecurseAndRemoveObjectsFromPalette(NiAVObject* apObject, NiAVObjectPalette* apPalette);
+#endif
 
 // Name & locals src: OR PDB.
 // FUNCTION PC1.2.1 0x006A8A00 XB1.2.1 0x82467278 PC1.2 0x006A85B0 PC1.1 0x00690220 PC1.0 0x00690450 XB1.0 ?.
@@ -55,6 +64,46 @@ void VampirismEffect::Finish()
             if (pcell && (pcell->GetState() == 6 || pcell->GetState() == 3 || pcell->GetState() == 5 || pcell->GetState() == 2))
             {
                 static_cast<Character*>(ptargetActor)->ApplyVampirismEffect(0.0f);
+#ifdef VIBLIVION
+                // Rebuild the cured head from the unmodified RaceFaceOffsetCoord so leftover SetAge vertex drift is cleared.
+                Character* pcharacter = static_cast<Character*>(ptargetActor);
+                TESNPC* pnpc = ptargetActor->GetActorValue(ActorValue::VAMPIRISM) == 0
+                    ? dynamic_cast<TESNPC*>(pcharacter->GetActorBase(false)) : 0;
+                NiAVObject* p3D = (pcharacter == pPlayer) ? pPlayer->Get3D(false) : pcharacter->Get3D();
+                if (pnpc && p3D && p3D->IsNode())
+                {
+                    NiAVObjectPalette* ptmpPal = 0;
+                    if (pcharacter->TESObjectREFR::GetAnimation() && pcharacter->TESObjectREFR::GetAnimation()->GetControllerManager())
+                        ptmpPal = pcharacter->TESObjectREFR::GetAnimation()->GetControllerManager()->GetObjectPalette();
+                    NiAVObject* pFaceSkinned = (NiAVObject*)pcharacter->GetFaceNodeSkinned(0);
+                    if (pFaceSkinned && pFaceSkinned->GetParent())
+                    {
+                        RecurseAndRemoveObjectsFromPalette(pFaceSkinned, ptmpPal);
+                        NiPointer<NiAVObject> spOld = pFaceSkinned->GetParent()->DetachChild(pFaceSkinned);
+                    }
+                    NiAVObject* pFaceBiped = (NiAVObject*)pcharacter->GetFaceNodeBiped(0);
+                    if (pFaceBiped && pFaceBiped->GetParent())
+                    {
+                        RecurseAndRemoveObjectsFromPalette(pFaceBiped, ptmpPal);
+                        NiPointer<NiAVObject> spOld = pFaceBiped->GetParent()->DetachChild(pFaceBiped);
+                    }
+                    SetDeviceThreadMode(3);
+                    pnpc->ClearHead();
+                    SetDeviceThreadMode(2);
+                    BipedAnim* pBiped = (pcharacter == pPlayer) ? pPlayer->GetBiped(false) : pcharacter->GetBiped();
+                    if (pBiped)
+                        pnpc->LinearFaceGenHeadLoad(pcharacter, pBiped);
+                    if (pcharacter->GetFaceNodeBiped(0) && pcharacter->GetFaceNodeSkinned(0) && pnpc->GetFormRace())
+                    {
+                        FaceGenNpcData npcData;
+                        pnpc->GetFormRace()->GetFaceGenData(pnpc, npcData);
+                        BSFaceGenManager::PrepareHeadForShaders((BSFaceGenNiNode*)pcharacter->GetFaceNodeBiped(0), npcData);
+                        BSFaceGenManager::PrepareHeadForShaders((BSFaceGenNiNode*)pcharacter->GetFaceNodeSkinned(0), npcData);
+                    }
+                    if (pcharacter->GetCurrentAIProcess())
+                        pcharacter->GetCurrentAIProcess()->ClearFaceAnimationData();
+                }
+#endif
                 bBipedAnimUpdateSkins = true;
                 ptargetActor->GetCurrentAIProcess()->Set3DUpdateFlag(1);
                 ptargetActor->GetCurrentAIProcess()->Update3dModel(ptargetActor);
