@@ -479,6 +479,10 @@ extern SettingT<GameSettingCollection> sNo;
 #ifdef VIBLIVION
 static bool s_bRaceSexApplyAge = true;
 static bool s_bRaceSexApplyComp = true;
+// Slider travel since the last apply; shape sliders drift FANATT_AGE/GENDER, so Age/Complexion move the face by delta.
+static bool s_bRaceSexRelative = false;
+static float s_fRaceSexAgeStep = 0.0f;
+static float s_fRaceSexCompStep = 0.0f;
 
 // Apply one FaceGen attribute while keeping the other strictly untouched, even if out of bounds.
 static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTypeE aeType, float afTarget)
@@ -810,39 +814,6 @@ bool RaceSexMenu::CheckSliderDiff(Tile* apTile)
     }
     if (bNoValue)
     {
-#ifdef VIBLIVION
-        // Keep cached fAge/fComp and main-pane sliders synced with RaceFaceOffsetCoord after coupled slider edits.
-        extern SettingT<GameSettingCollection> sComplexion;
-        TESNPC* pNPC = (TESNPC*)pPlayer->GetObjectReference();
-        if (pNPC && pNPC->GetFormRace())
-        {
-            FaceGenData kCoord;
-            BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->GetMeanFaceCoord(),
-                (FaceGenData*)pNPC->GetOffsetFaceCoord(), &kCoord, 0, 0.0f);
-            float fAgeAttr = BSFaceGenManager::GetFaceCoordAttribute(&kCoord, FANATT_AGE, FANTYPE_GEO);
-            float fAgeSlider = FLerp(0.0f, 1.0f, 15.0f, 65.0f, fAgeAttr);
-            Tile* pAgeTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
-            if (pAgeTile)
-            {
-                SetSliderValue(pAgeTile, fAgeSlider);
-                // Read back the tile value so XML clamping cannot make SliderRelease trigger a spurious head rebuild.
-                fAge = pAgeTile->GetFloat(Tile::eUser0);
-            }
-            else
-                fAge = fAgeSlider;
-            float fSexFaceOffset = pNPC->GetSex() == SEX_MALE ? -2.0f : 2.0f;
-            float fCompAttr = BSFaceGenManager::GetFaceCoordAttribute(&kCoord, FANATT_GENDER, FANTYPE_GEO) - fSexFaceOffset;
-            float fCompSlider = FLerp(0.0f, 1.0f, -2.0f, 2.0f, fCompAttr);
-            Tile* pCompTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sComplexion.uValue.str));
-            if (pCompTile)
-            {
-                SetSliderValue(pCompTile, fCompSlider);
-                fComp = pCompTile->GetFloat(Tile::eUser0);
-            }
-            else
-                fComp = fCompSlider;
-        }
-#endif
         ResetSliders(apTile, (Tile*)pLast);
         return true;
     }
@@ -921,6 +892,9 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
         float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
         float fAge = pme->fAge;
         float fvalNewGeo = FLerp(15.0f, 65.0f, 0.0f, 1.0f, fAge);
+        // Slider ends stay absolute so the extremes remain reachable after coupled drift.
+        if (s_bRaceSexRelative && fAge > 0.0f && fAge < 1.0f)
+            fvalNewGeo = fvalOldGeo + s_fRaceSexAgeStep * 50.0f;
         float fvalNewTex = fvalOldTex - (fvalOldGeo - fvalNewGeo);
         fvalNewGeo = min(max(fvalNewGeo, 15.0f), 65.0f);
         fvalNewTex = min(max(fvalNewTex, 15.0f), 65.0f);
@@ -933,6 +907,8 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
         float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX) - pnpc->GetSexFaceOffset();
         float fComp = pme->fComp;
         float fvalNewGeo = FLerp(-2.0f, 2.0f, 0.0f, 1.0f, fComp);
+        if (s_bRaceSexRelative && fComp > 0.0f && fComp < 1.0f)
+            fvalNewGeo = fvalOldGeo + s_fRaceSexCompStep * 4.0f;
         float fvalNewTex = fvalOldTex - (fvalOldGeo - fvalNewGeo);
         fvalNewGeo = min(max(fvalNewGeo, -2.0f), 2.0f);
         fvalNewTex = min(max(fvalNewTex, -2.0f), 2.0f);
@@ -2075,6 +2051,9 @@ void RaceSexMenu::SliderRelease()
 #ifdef VIBLIVION
         s_bRaceSexApplyAge = (fX != fAge);
         s_bRaceSexApplyComp = (fY != fComp);
+        s_bRaceSexRelative = true;
+        s_fRaceSexAgeStep = fX - fAge;
+        s_fRaceSexCompStep = fY - fComp;
 #endif
         this->fAge = fX;
         this->fComp = fY;
@@ -2083,6 +2062,7 @@ void RaceSexMenu::SliderRelease()
 #ifdef VIBLIVION
         s_bRaceSexApplyAge = true;
         s_bRaceSexApplyComp = true;
+        s_bRaceSexRelative = false;
 #endif
         UpdatePlayerBody();
     }
