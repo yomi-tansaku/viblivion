@@ -131,7 +131,11 @@ SettingT<INISettingCollection> BSFaceGenManager::bUseFaceGenHeads("bUseFaceGenHe
 // INIT PC1.2.1 0x009F89B0 XB1.2.1 ? PC1.2 0x009F86D0 PC1.1 0x009C4BA0 PC1.0 0x009B6580 XB1.0 ?.
 // DEST PC1.2.1 0x00A23340 XB1.2.1 ? PC1.2 0x00A23060 PC1.1 0x009F8910 PC1.0 0x009E7290 XB1.0 ?.
 // GLOBAL PC1.2.1 0x00B120BC XB1.2.1 ? PC1.2 0x00B120BC PC1.1 0x00AF9170 PC1.0 0x00AE0170 XB1.0 ?. Name src: OR PDB
+#ifdef VIBLIVION
+SettingT<INISettingCollection> BSFaceGenManager::bFixNormals("bFixFaceNormals:General", true);
+#else
 SettingT<INISettingCollection> BSFaceGenManager::bFixNormals("bFixFaceNormals:General", false);
+#endif
 // INIT PC1.2.1 0x009F8A10 XB1.2.1 ? PC1.2 0x009F8730 PC1.1 0x009C4BC0 PC1.0 0x009B65A0 XB1.0 ?.
 // DEST PC1.2.1 0x00A23370 XB1.2.1 ? PC1.2 0x00A23090 PC1.1 0x009F8920 PC1.0 0x009E72A0 XB1.0 ?.
 // GLOBAL PC1.2.1 0x00B120C4 XB1.2.1 ? PC1.2 0x00B120C4 PC1.1 0x00AF9148 PC1.0 0x00AE0148 XB1.0 ?. Name src: OR PDB
@@ -1502,8 +1506,10 @@ bool BSFaceGenManager::CreateFaceGenHead(BSFaceGenNiNode*& apOutNodeBiped, BSFac
         sptexBase = 0;
         spshape = 0;
     }
+#ifndef VIBLIVION
     if (BSFaceGenManager::bFixNormals.uValue.b && pshapeHead && pshapeEars)
         FixNormals(pshapeHead, pshapeEars, 0.1f, 0, false);
+#endif
     if (arNpcData.pHair)
         BSFaceGenManager::AttachHairToHead(apOutNodeBiped, apOutNodeSkinned, arNpcData, abForceNoSkinning);
     if (arNpcData.pLeftEye && arNpcData.pRightEye)

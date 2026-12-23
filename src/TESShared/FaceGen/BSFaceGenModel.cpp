@@ -1342,8 +1342,15 @@ bool BSFaceGenModel::ApplyCoordinateTexturingToMesh(const FaceGenData* apCoord, 
     std::vector<BSFaceGenRGBA, FaceGenAlloc<BSFaceGenRGBA> >* pPixels = spimageOut->GetUncompressedImage();
     UInt32 uiPixels = uiWidth * uiHeight;
     pPixels->assign(uiPixels, emtpyRGBA);
+#ifdef VIBLIVION
+    // Retail truncates coord and scale by 256 in SInt32 and compresses the small delta map to DXT5 (whose
+    // 5:6:5 RGB turns neutral 127/128 into green/purple tints). Accumulate in float and keep RGBA32 lossless.
+    float* pfSum = new float[uiPixels * 3];
+    memset(pfSum, 0, uiPixels * 3 * sizeof(float));
+#else
     SInt32* piSum = new SInt32[uiPixels * 3];
     memset(piSum, 0, uiPixels * 3 * sizeof(SInt32));
+#endif
     UInt32 uiMorphs;
     if (aiForceBasisSize)
     {
@@ -1363,6 +1370,28 @@ bool BSFaceGenModel::ApplyCoordinateTexturingToMesh(const FaceGenData* apCoord, 
             fr2Assert("..\\TES Shared\\FaceGen\\BSFaceGenModel.cpp", 0x462);
         if (pTextureData->pEGTData->EGTBasis[0][m].height != uiHeight)
             fr2Assert("..\\TES Shared\\FaceGen\\BSFaceGenModel.cpp", 0x463);
+#ifdef VIBLIVION
+        float fCoord = (*apCoord)[1][0][m][0];
+        if (fCoord == 0.0f)
+            continue;
+        float fScale = pTextureData->pEGTData->EGTBasis[0][m].scale * fCoord;
+        if (fScale == 0.0f)
+            continue;
+        UInt32 uiStride = (pTextureData->pEGTData)->EGTBasis[0][m].rowPad
+            + (pTextureData->pEGTData)->EGTBasis[0][m].width;
+        for (UInt32 c = 0; c < 3; c++)
+        {
+            const UInt8* pucSrc = &pTextureData->pEGTData->EGTBasis[0][m].img[c][0];
+            float* pfDst = pfSum + c;
+            for (UInt32 y = uiHeight; y; y--)
+            {
+                for (UInt32 x = 0; x < uiWidth; x++)
+                    pfDst[x * 3] += (SInt8)pucSrc[x] * fScale;
+                pucSrc += uiStride;
+                pfDst += uiWidth * 3;
+            }
+        }
+#else
 #if OBLIVION_VERSION < OBLIVION_1_2_0214
         SInt32 iCoord = (SInt32)((*apCoord)[1][0][m][0] * 256.0f);
 #else
@@ -1389,7 +1418,24 @@ bool BSFaceGenModel::ApplyCoordinateTexturingToMesh(const FaceGenData* apCoord, 
                 piDst += uiWidth * 3;
             }
         }
+#endif
     }
+#ifdef VIBLIVION
+    for (SInt32 c = 0; c < 3; c++)
+    {
+        float* pfDst = &(*pPixels->begin()).pColor[0] + c;
+        float* pfSrc = pfSum + c;
+        for (UInt32 y = uiHeight; y; y--)
+        {
+            for (UInt32 x = 0; x < uiWidth; x++)
+                pfDst[x * 4] = pfSrc[x * 3];
+            pfDst += uiWidth * 4;
+            pfSrc += uiWidth * 3;
+        }
+    }
+    delete[] pfSum;
+    aspReturnBaseMod = (NiTexture*)spimageOut->GetCompressedImage(-255.0f, 255.0f, 0.5f, NiPixelFormat::RGBA32);
+#else
     for (SInt32 c = 0; c < 3; c++)
     {
         float* pfDst = &(*pPixels->begin()).pColor[0] + c;
@@ -1408,6 +1454,7 @@ bool BSFaceGenModel::ApplyCoordinateTexturingToMesh(const FaceGenData* apCoord, 
     }
     delete[] piSum;
     aspReturnBaseMod = (NiTexture*)spimageOut->GetCompressedImage(-255.0f, 255.0f, 0.5f, NiPixelFormat::DXT5);
+#endif
     return true;
 }
 

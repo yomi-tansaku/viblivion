@@ -309,6 +309,68 @@ NiSkinPartition::~NiSkinPartition()
     delete[] m_pkPartitions;
 }
 
+#ifdef VIBLIVION
+NiSkinPartition* NiSkinPartition::CloneFast() const
+{
+    NiSkinPartition* pkCopy = new NiSkinPartition;
+    if (!pkCopy)
+        return NULL;
+    pkCopy->m_uiPartitions = m_uiPartitions;
+    if (!m_uiPartitions || !m_pkPartitions)
+        return pkCopy;
+    pkCopy->m_pkPartitions = new Partition[m_uiPartitions];
+    for (UInt32 i = 0; i < m_uiPartitions; i++)
+    {
+        const Partition& rSrc = m_pkPartitions[i];
+        Partition& rDst = pkCopy->m_pkPartitions[i];
+        rDst.m_usVertices = rSrc.m_usVertices;
+        rDst.m_usTriangles = rSrc.m_usTriangles;
+        rDst.m_usBones = rSrc.m_usBones;
+        rDst.m_usStrips = rSrc.m_usStrips;
+        rDst.m_usBonesPerVertex = rSrc.m_usBonesPerVertex;
+        rDst.m_pkBuffData = NULL;
+
+        if (rSrc.m_pusBones && rSrc.m_usBones)
+        {
+            rDst.m_pusBones = NiAlloc(unsigned short, rSrc.m_usBones);
+            memcpy(rDst.m_pusBones, rSrc.m_pusBones, rSrc.m_usBones * sizeof(unsigned short));
+        }
+        if (rSrc.m_pusVertexMap && rSrc.m_usVertices)
+        {
+            rDst.m_pusVertexMap = NiAlloc(unsigned short, rSrc.m_usVertices);
+            memcpy(rDst.m_pusVertexMap, rSrc.m_pusVertexMap, rSrc.m_usVertices * sizeof(unsigned short));
+        }
+        UInt32 uiInteractions = (UInt32)rSrc.m_usBonesPerVertex * (UInt32)rSrc.m_usVertices;
+        if (rSrc.m_pfWeights && uiInteractions)
+        {
+            rDst.m_pfWeights = NiAlloc(float, uiInteractions);
+            memcpy(rDst.m_pfWeights, rSrc.m_pfWeights, uiInteractions * sizeof(float));
+        }
+        if (rSrc.m_pucBonePalette && uiInteractions)
+        {
+            rDst.m_pucBonePalette = NiAlloc(unsigned char, uiInteractions);
+            memcpy(rDst.m_pucBonePalette, rSrc.m_pucBonePalette, uiInteractions * sizeof(unsigned char));
+        }
+        UInt32 uiListLen = 0;
+        if (rSrc.m_usStrips == 0)
+            uiListLen = 3u * rSrc.m_usTriangles;
+        else if (rSrc.m_pusStripLengths)
+        {
+            rDst.m_pusStripLengths = NiAlloc(unsigned short, rSrc.m_usStrips);
+            memcpy(rDst.m_pusStripLengths, rSrc.m_pusStripLengths, rSrc.m_usStrips * sizeof(unsigned short));
+            for (UInt16 s = 0; s < rSrc.m_usStrips; s++)
+                uiListLen += rSrc.m_pusStripLengths[s];
+        }
+        if (rSrc.m_pusTriList && uiListLen)
+        {
+            rDst.m_pusTriList = NiAlloc(unsigned short, uiListLen);
+            memcpy(rDst.m_pusTriList, rSrc.m_pusTriList, uiListLen * sizeof(unsigned short));
+        }
+    }
+    return pkCopy;
+}
+#endif
+
 // Name & args & locals src: Gamebryo 1.2.2.6. Body src: Gamebryo 1.2.2.6 (verbatim).
 // FUNCTION PC1.2.1 0x0072E010 XB1.2.1 0x82627500 PC1.2 0x008F9A30 PC1.1 0x007698C0 PC1.0 0x00769BB0 XB1.0 ?.
 void NiSkinPartition::LoadBinary(NiStream& kStream)

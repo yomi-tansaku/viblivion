@@ -1865,6 +1865,15 @@ void HighProcess::Update3dModel(Actor* apActor)
     apActor->ReplaceModel();
     if (bresetUpdate)
         bBipedAnimUpdateSkins = false;
+#ifdef VIBLIVION
+    TESNPC* pnpc = apActor->IsNPC() ? (TESNPC*)apActor->GetObjectReference() : 0;
+    if (pnpc)
+        pnpc->FixNPCNormals(apActor);
+    BSShaderManager::GetShadowSceneNode(0)->AddObject(apActor->Get3D());
+    BSFaceGenAnimationData* panimdata = apActor->GetFaceAnimationData();
+    if (panimdata)
+        panimdata->SetDead(apActor->IsDead(false), 1);
+#else
     BSShaderManager::GetShadowSceneNode(0)->AddObject(apActor->Get3D());
     TESNPC* pnpc = 0;
     if (apActor->IsNPC())
@@ -1874,6 +1883,7 @@ void HighProcess::Update3dModel(Actor* apActor)
         panimdata->SetDead(apActor->IsDead(false), 1);
     if (pnpc)
         pnpc->FixNPCNormals(apActor);
+#endif
     RefreshMagicShaderEffects(apActor, 1, 1, 0);
     if (BSShaderManager::bImageSpaceEffects && BSShaderManager::bUseRefractionShader && BSShaderManager::eShaderLevel >= 2 && apActor->IsRefractive())
         apActor->SetRefraction(true, apActor->GetExtra()->GetRefractionPropertyExtra()->fRefractionPower);

@@ -129,6 +129,9 @@ public:
     // Name src: Gamebryo 1.2.2.6.
     // FUNCTION PC1.2.1 INLINEE XB1.2.1 ? PC1.2 INLINEE PC1.1 INLINEE PC1.0 INLINEE XB1.0 ?.
     const Partition* GetPartitions() const { return m_pkPartitions; }
+#ifdef VIBLIVION
+    NiSkinPartition* CloneFast() const;
+#endif
 
 protected:
     typedef NiTSet<BoneSet*> NiBoneSetCollection;

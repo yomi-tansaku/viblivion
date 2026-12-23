@@ -314,6 +314,16 @@ NiSourceTexture* BSFaceGenImage::GetCompressedImage(float afUncompressedMin, flo
         UInt8* pbuffer = pData->m_pucPixels + pData->m_puiOffsetInBytes[0];
         for (UInt32 i = 0; i < uiCount; i++)
         {
+#ifdef VIBLIVION
+            // Drop FloorValue and round to nearest so delta 0.0 maps to 128 (0x80, matching spDefaultBaseMod) instead of 127.
+            for (UInt32 c = 0; c < 4; c++)
+            {
+                float fValue = kPixel->pColor[c];
+                fValue = fValue >= afUncompressedMin ? (fValue <= afUncompressedMax ? fValue : afUncompressedMax) : afUncompressedMin;
+                SInt32 iValue = (SInt32)((fValue - afUncompressedMin) * afScale + 0.5f);
+                pbuffer[c] = (UInt8)(iValue < 0 ? 0 : (iValue > 255 ? 255 : iValue));
+            }
+#else
             float fValue = kPixel->pColor[0];
             pbuffer[0] = (UInt8)(SInt32)((FloorValue(fValue >= afUncompressedMin ? (fValue <= afUncompressedMax ? fValue : afUncompressedMax) : afUncompressedMin) - afUncompressedMin) * afScale);
             fValue = kPixel->pColor[1];
@@ -322,6 +332,7 @@ NiSourceTexture* BSFaceGenImage::GetCompressedImage(float afUncompressedMin, flo
             pbuffer[2] = (UInt8)(SInt32)((FloorValue(fValue >= afUncompressedMin ? (fValue <= afUncompressedMax ? fValue : afUncompressedMax) : afUncompressedMin) - afUncompressedMin) * afScale);
             fValue = kPixel->pColor[3];
             pbuffer[3] = (UInt8)(SInt32)((FloorValue(fValue >= afUncompressedMin ? (fValue <= afUncompressedMax ? fValue : afUncompressedMax) : afUncompressedMin) - afUncompressedMin) * afScale);
+#endif
             pbuffer += 4;
             ++kPixel;
         }

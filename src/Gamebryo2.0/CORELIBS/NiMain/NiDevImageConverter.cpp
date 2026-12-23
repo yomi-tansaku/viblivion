@@ -2235,6 +2235,16 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                     // if the fine level has a width of one, must special-case
                     for (j = 0; j < uiCoarseHeight; j++)
                     {
+#ifdef VIBLIVION
+                        *(pucCoarse++) = ((unsigned int)pucFine[0]
+                            + (unsigned int)pucFine[4] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[1]
+                            + (unsigned int)pucFine[5] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[2]
+                            + (unsigned int)pucFine[6] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[3]
+                            + (unsigned int)pucFine[7] + 1) >> 1;
+#else
                         *(pucCoarse++) = ((unsigned int)pucFine[0] 
                             + (unsigned int)pucFine[4]) >> 1;
                         *(pucCoarse++) = ((unsigned int)pucFine[1] +
@@ -2243,6 +2253,7 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                             (unsigned int)pucFine[6]) >> 1;
                         *(pucCoarse++) = ((unsigned int)pucFine[3] + 
                             (unsigned int)pucFine[7]) >> 1;
+#endif
 
                         // step down two pixels
                         pucFine += 8; 
@@ -2253,6 +2264,16 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                     // if the fine level has a height of one, must special-case
                     for (i = 0; i < uiCoarseWidth; i++)
                     {
+#ifdef VIBLIVION
+                        *(pucCoarse++) = ((unsigned int)pucFine[0]
+                            + (unsigned int)pucFine[4] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[1]
+                            + (unsigned int)pucFine[5] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[2]
+                            + (unsigned int)pucFine[6] + 1) >> 1;
+                        *(pucCoarse++) = ((unsigned int)pucFine[3]
+                            + (unsigned int)pucFine[7] + 1) >> 1;
+#else
                         *(pucCoarse++) = ((unsigned int)pucFine[0] 
                             + (unsigned int)pucFine[4]) >> 1;
                         *(pucCoarse++) = ((unsigned int)pucFine[1] +
@@ -2261,6 +2282,7 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                             (unsigned int)pucFine[6]) >> 1;
                         *(pucCoarse++) = ((unsigned int)pucFine[3] + 
                             (unsigned int)pucFine[7]) >> 1;
+#endif
 
                         pucFine += 8; // step over two pixels
                     }
@@ -2271,6 +2293,32 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                     {
                         for (i = 0; i < uiCoarseWidth; i++)
                         {
+#ifdef VIBLIVION
+                            *(pucCoarse++)
+                                = ((unsigned int)pucFine[0]
+                                + (unsigned int)pucFine[4] +
+                                (unsigned int)pucFine[uiFineRowStride] +
+                                (unsigned int)pucFine[uiFineRowStride + 4] + 2)
+                                    >> 2;
+                            *(pucCoarse++)
+                                = ((unsigned int)pucFine[1] +
+                                (unsigned int)pucFine[5] +
+                                (unsigned int)pucFine[uiFineRowStride + 1] +
+                                (unsigned int)pucFine[uiFineRowStride + 5] + 2)
+                                    >> 2;
+                            *(pucCoarse++)
+                                = ((unsigned int)pucFine[2] +
+                                (unsigned int)pucFine[6] +
+                                (unsigned int)pucFine[uiFineRowStride + 2] +
+                                (unsigned int)pucFine[uiFineRowStride + 6] + 2)
+                                    >> 2;
+                            *(pucCoarse++)
+                                = ((unsigned int)pucFine[3] +
+                                (unsigned int)pucFine[7] +
+                                (unsigned int)pucFine[uiFineRowStride + 3] +
+                                (unsigned int)pucFine[uiFineRowStride + 7] + 2)
+                                    >> 2;
+#else
                             *(pucCoarse++) 
                                 = ((unsigned int)pucFine[0] 
                                 + (unsigned int)pucFine[4] +
@@ -2295,6 +2343,7 @@ NiPixelData* NiDevImageConverter::GenerateMipmapLevels(const NiPixelData* pkSrc,
                                 (unsigned int)pucFine[uiFineRowStride + 3] + 
                                 (unsigned int)pucFine[uiFineRowStride + 7])
                                     >> 2;
+#endif
 
                             pucFine += 8; // step over two pixels
                         }

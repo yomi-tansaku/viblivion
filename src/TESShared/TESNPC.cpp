@@ -43,6 +43,9 @@
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCamera.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCloningProcess.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiGeometry.h"
+#ifdef VIBLIVION
+#include "SeamWeld.h"
+#endif
 #include "Gamebryo2.0/CORELIBS/NiMain/NiLines.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMaterialProperty.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiMath.h"
@@ -1953,6 +1956,9 @@ void TESNPC::AttachHead(TESObjectREFR* apRef, BipedAnim* apBipedAnim, BSFaceGenN
         pnodeBase->Update(0.0f, false);
     }
     FixDisplayedHeadParts(apRef, 0);
+#ifdef VIBLIVION
+    FixNPCNormals(apRef);
+#endif
 }
 
 // One saved face: the race face data and the NPC face data.
@@ -2391,6 +2397,11 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
 {
     if (!apRef || !BSFaceGenManager::GetFixNormals())
         return;
+#ifdef VIBLIVION
+    SeamWeld::FixNPCNormals(apRef);
+    if (apRef == pPlayer)
+        return;
+#else
     NiNode* p3D = (NiNode*)apRef->Get3D();
     BSFaceGenNiNode* phead = (BSFaceGenNiNode*)(spHeadSkinned = (BSFaceGenNiNode*)apRef->GetFaceNode(0));
     NiAVObject* pHeadObject = (NiAVObject*)BSUtilities::GetObjectByName(p3D, TESRace::GetHeadPartNodeName(RHP_HEAD));
@@ -2458,6 +2469,7 @@ void TESNPC::FixNPCNormals(TESObjectREFR* apRef)
             }
         }
     }
+#endif
     if (!GetFormRace())
         return;
     // The face data is gathered from the NPC here rather than through TESRace::GetFaceGenData.
