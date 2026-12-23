@@ -5,6 +5,9 @@
 #endif
 #include "BSShader/BSShaderManager.h"
 #include "BSShader/BSShaderProperty.h"
+#ifdef VIBLIVION
+#include "RenderThread.h"
+#endif
 #include "BSShader/Lighting30ShaderProperty.h"
 #include "BSShader/ShadowSceneNode.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCamera.h"
@@ -593,6 +596,10 @@ void RaceSexMenu::DoClick(SInt32 aiID, Tile* apTarget)
             TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
             pnpc->RecallUndo();
             ReCreatePlayerHead();
+#ifdef VIBLIVION
+            // Refresh cached fAge/fComp and UI controls to match the restored face coordinates.
+            UpdateLimits(0);
+#endif
         }
         else
         {
@@ -758,6 +765,39 @@ bool RaceSexMenu::CheckSliderDiff(Tile* apTile)
     }
     if (bNoValue)
     {
+#ifdef VIBLIVION
+        // Keep cached fAge/fComp and main-pane sliders synced with RaceFaceOffsetCoord after coupled slider edits.
+        extern SettingT<GameSettingCollection> sComplexion;
+        TESNPC* pNPC = (TESNPC*)pPlayer->GetObjectReference();
+        if (pNPC && pNPC->GetFormRace())
+        {
+            FaceGenData kCoord;
+            BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->GetMeanFaceCoord(),
+                (FaceGenData*)pNPC->GetOffsetFaceCoord(), &kCoord, 0, 0.0f);
+            float fAgeAttr = BSFaceGenManager::GetFaceCoordAttribute(&kCoord, FANATT_AGE, FANTYPE_GEO);
+            float fAgeSlider = FLerp(0.0f, 1.0f, 15.0f, 65.0f, fAgeAttr);
+            Tile* pAgeTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
+            if (pAgeTile)
+            {
+                SetSliderValue(pAgeTile, fAgeSlider);
+                // Read back the tile value so XML clamping cannot make SliderRelease trigger a spurious head rebuild.
+                fAge = pAgeTile->GetFloat(Tile::eUser0);
+            }
+            else
+                fAge = fAgeSlider;
+            float fSexFaceOffset = pNPC->GetSex() == SEX_MALE ? -2.0f : 2.0f;
+            float fCompAttr = BSFaceGenManager::GetFaceCoordAttribute(&kCoord, FANATT_GENDER, FANTYPE_GEO) - fSexFaceOffset;
+            float fCompSlider = FLerp(0.0f, 1.0f, -2.0f, 2.0f, fCompAttr);
+            Tile* pCompTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sComplexion.uValue.str));
+            if (pCompTile)
+            {
+                SetSliderValue(pCompTile, fCompSlider);
+                fComp = pCompTile->GetFloat(Tile::eUser0);
+            }
+            else
+                fComp = fCompSlider;
+        }
+#endif
         ResetSliders(apTile, (Tile*)pLast);
         return true;
     }
@@ -1337,8 +1377,16 @@ void RaceSexMenu::ChangeEyes(bool abRecreateHead)
     {
         if ((SInt32)iEyes != GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sEyes.uValue.str))->GetFloat(Tile::eUser0))
             SetToggleValue(GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sEyes.uValue.str)), (float)(SInt32)this->iEyes);
+#ifdef VIBLIVION
+        // UpdatePlayerEyes swaps both face nodes in place via TESNPC::SwapEyes; only rebuild if nodes were cloned.
+        TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
+        if (abRecreateHead && (!pnpc || pPlayer->GetFaceNodeBiped(0) != (BSFaceGenNiNode*)pnpc->spHeadBiped ||
+            pPlayer->GetFaceNodeSkinned(0) != (BSFaceGenNiNode*)pnpc->spHeadSkinned))
+            ReCreatePlayerHead();
+#else
         if (abRecreateHead)
             ReCreatePlayerHead();
+#endif
     }
 }
 
@@ -1706,7 +1754,12 @@ void RaceSexMenu::ChangeHairColor(bool abChangeName)
     float fcolorR = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
     float fcolorG = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
     float fcolorB = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+    UInt32 icolor = ((UInt8)(SInt32)(fcolorB * 255.0f + 0.5f) << 16) | ((UInt8)(SInt32)(fcolorG * 255.0f + 0.5f) << 8)
+        | (UInt8)(SInt32)(fcolorR * 255.0f + 0.5f);
+#else
     UInt32 icolor = ((UInt8)(fcolorB * 255.0f) << 16) | ((UInt8)(fcolorG * 255.0f) << 8) | (UInt8)(fcolorR * 255.0f);
+#endif
     TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
     if (abChangeName)
     {
@@ -2042,7 +2095,11 @@ bool RaceSexMenu::UpdatePlayerEyes()
     TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
     NiPointer<NiTriBasedGeom> spLeftEye;
     NiPointer<NiTriBasedGeom> spRightEye;
+#ifdef VIBLIVION
+    if (pPlayer->GetFaceNodeBiped(0) || pPlayer->GetFaceNodeSkinned(0))
+#else
     if (pPlayer->GetFaceNodeBiped(0))
+#endif
     {
         BSSimpleList<TESEyes*>* peyes_list = &pnpc->GetFormRace()->EyeList;
         SInt32 a = -1;
@@ -2074,6 +2131,11 @@ bool RaceSexMenu::UpdatePlayerEyes()
                 ->Set(Tile::eUser6, peye_item->GetFullName());
             pnpc->SetEyeColor(peye_item);
         }
+#ifdef VIBLIVION
+        RenderThreadTouch(RT_TOUCH_GENERAL);
+        pnpc->SwapEyes(peye_item);
+        return true;
+#else
         UInt32 isizeArray = ((NiNode*)pPlayer->GetFaceNodeBiped(0))->GetArrayCount();
         for (UInt32 ichild = 0; ichild < isizeArray; ichild++)
         {
@@ -2112,6 +2174,7 @@ bool RaceSexMenu::UpdatePlayerEyes()
         if (pobj)
             BSShaderManager::PrepareObject(pobj, 1, 1, 1);
         return true;
+#endif
     }
     return false;
 }
