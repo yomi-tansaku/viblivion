@@ -1822,11 +1822,9 @@ static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFo
     const bool bPairHeadUpper = !aRawGeoms[SEAM_HEAD].empty() && !aRawGeoms[SEAM_UPPER_BODY].empty();
     const bool bPairUpperArms = !aRawGeoms[SEAM_UPPER_BODY].empty() && !aRawGeoms[SEAM_ARMS].empty();
     const bool bPairArmsHand = !aRawGeoms[SEAM_ARMS].empty() && !aRawGeoms[SEAM_HAND].empty();
-    const bool bPairUpperHand =
-        aRawGeoms[SEAM_ARMS].empty() && !aRawGeoms[SEAM_UPPER_BODY].empty() && !aRawGeoms[SEAM_HAND].empty();
     const bool bPairLowerFoot = !aRawGeoms[SEAM_LOWER_BODY].empty() && !aRawGeoms[SEAM_FOOT].empty();
 
-    if (!bPairHeadUpper && !bPairUpperArms && !bPairArmsHand && !bPairUpperHand && !bPairLowerFoot)
+    if (!bPairHeadUpper && !bPairUpperArms && !bPairArmsHand && !bPairLowerFoot)
         return;
 
     UInt32 uiGeomCount = 0;
@@ -1842,24 +1840,18 @@ static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFo
         SeamPrepareTierCache(SEAM_ARMS, aRawGeoms[SEAM_ARMS], aRawGeoms[SEAM_UPPER_BODY], aPlans[SEAM_ARMS]);
     if (bPairArmsHand)
         SeamPrepareTierCache(SEAM_HAND, aRawGeoms[SEAM_HAND], aRawGeoms[SEAM_ARMS], aPlans[SEAM_HAND]);
-    else if (bPairUpperHand)
-        SeamPrepareTierCache(SEAM_HAND, aRawGeoms[SEAM_HAND], aRawGeoms[SEAM_UPPER_BODY], aPlans[SEAM_HAND]);
     if (bPairLowerFoot)
         SeamPrepareTierCache(SEAM_FOOT, aRawGeoms[SEAM_FOOT], aRawGeoms[SEAM_LOWER_BODY], aPlans[SEAM_FOOT]);
 
     const bool bMissUpperArms = bPairUpperArms && SeamHasCacheMiss(aPlans[SEAM_ARMS]);
     const bool bMissArmsHand = bPairArmsHand && SeamHasCacheMiss(aPlans[SEAM_HAND]);
-    const bool bMissUpperHand = bPairUpperHand && SeamHasCacheMiss(aPlans[SEAM_HAND]);
     const bool bMissLowerFoot = bPairLowerFoot && SeamHasCacheMiss(aPlans[SEAM_FOOT]);
     // Keep UpperBody -> Arms active if Hand missed so Hand sees identical Arms normals.
     const bool bRunUpperArms = bMissUpperArms || (bPairUpperArms && bMissArmsHand);
 
-    const bool bNeedTier[SEAM_TIER_COUNT] = {bPairHeadUpper,
-                                             bPairHeadUpper || bRunUpperArms || bMissUpperHand,
-                                             bRunUpperArms || bMissArmsHand,
-                                             bMissArmsHand || bMissUpperHand,
-                                             bMissLowerFoot,
-                                             bMissLowerFoot};
+    const bool bNeedTier[SEAM_TIER_COUNT] = {
+        bPairHeadUpper, bPairHeadUpper || bRunUpperArms, bRunUpperArms || bMissArmsHand, bMissArmsHand, bMissLowerFoot,
+        bMissLowerFoot};
     SeamScratch kScratch;
     std::vector<SeamMeshPose> aTiers[SEAM_TIER_COUNT];
     std::vector<size_t> aPoseIdx[SEAM_TIER_COUNT];
@@ -1886,8 +1878,6 @@ static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFo
         SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f);
     if (bMissArmsHand)
         SeamMarkOverlapBoxes(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f);
-    else if (bMissUpperHand)
-        SeamMarkOverlapBoxes(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f);
     if (bMissLowerFoot)
         SeamMarkOverlapBoxes(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f);
 
@@ -1908,8 +1898,6 @@ static void SeamFixTree(NiNode* apRoot, const TESObjectREFR* apRef, UInt32 auiFo
         SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_ARMS], 0.5f, kScratch);
     if (bMissArmsHand)
         SeamPropagateTier(aTiers[SEAM_ARMS], aTiers[SEAM_HAND], 0.5f, kScratch);
-    else if (bMissUpperHand)
-        SeamPropagateTier(aTiers[SEAM_UPPER_BODY], aTiers[SEAM_HAND], 0.5f, kScratch);
     if (bMissLowerFoot)
         SeamPropagateTier(aTiers[SEAM_LOWER_BODY], aTiers[SEAM_FOOT], 0.5f, kScratch);
 
