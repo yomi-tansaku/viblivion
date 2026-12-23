@@ -2064,6 +2064,108 @@ void TESNPC::SetVampirismEffect(float afAmount)
     if (!pVampireRace)
         return;
     FaceGenData* pVampire = (FaceGenData*)pVampireRace->MeanFaceCoord;
+#ifdef VIBLIVION
+    // Preserve the pre-update scratchpad so any live-head geometry delta matches what is actually on the mesh,
+    // then rebuild VampireFaceOffsetCoord cleanly from RaceFaceOffsetCoord (preserving gender/shape/sliders and
+    // preventing repeated updates, feeds, or reloads from stacking age/texture drift).
+    FaceGenData prevVampOffset;
+    bool bHavePrevVamp = true;
+    for (UInt32 i = 0; i < 2; i++)
+        for (UInt32 j = 0; j < 2; j++)
+            if (VampireFaceOffsetCoord[i][j].numRows() != RaceFaceOffsetCoord[i][j].numRows()
+                || VampireFaceOffsetCoord[i][j].numCols() != RaceFaceOffsetCoord[i][j].numCols())
+                bHavePrevVamp = false;
+    if (bHavePrevVamp)
+        BSFaceGenManager::CopyFaceGenCoord(&VampireFaceOffsetCoord, &prevVampOffset);
+    else
+        BSFaceGenManager::CopyFaceGenCoord(&RaceFaceOffsetCoord, &prevVampOffset);
+    BSFaceGenManager::CopyFaceGenCoord(&RaceFaceOffsetCoord, &VampireFaceOffsetCoord);
+    if (afAmount > 0.0f && GetActorValue(ActorValue::VAMPIRISM) != 0)
+    {
+        double fScale = (double)afAmount / 100.0;
+        for (SInt32 i = 0; i < 31; i++)
+        {
+            float fBaseVal = BSFaceGenManager::GetFaceCoordValue(&RaceFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i);
+            float fVampVal = BSFaceGenManager::GetFaceCoordValue(pVampire, FANTYPE_TEX, FANSYMM_SYMM, i);
+            float fBlended = (float)(fBaseVal + (fVampVal - fBaseVal) * fScale);
+            BSFaceGenManager::SetFaceCoordValue((FaceGenData*)VampireFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i, fBlended);
+        }
+        if (GetFormRace())
+        {
+            FaceGenData baseCoord;
+            BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)GetFormRace()->MeanFaceCoord, &RaceFaceOffsetCoord, &baseCoord, 0, 0.0f);
+            float fBaseGeo = BSFaceGenManager::GetFaceCoordAttribute(&baseCoord, FANATT_AGE, FANTYPE_GEO);
+            float fBaseTex = BSFaceGenManager::GetFaceCoordAttribute(&baseCoord, FANATT_AGE, FANTYPE_TEX);
+            float fTargetAge = (float)(fScale * TESNPC::iVampirismAgeOffset.uValue.i + fBaseGeo);
+            SInt32 iTargetAge = (SInt32)fTargetAge;
+            float fNewGeo = (float)iTargetAge;
+            float fNewTex = fBaseTex - (fBaseGeo - fNewGeo);
+            fNewGeo = min(max(fNewGeo, 15.0f), 65.0f);
+            fNewTex = min(max(fNewTex, 15.0f), 65.0f);
+
+            FaceGenData vampMain;
+            BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)GetFormRace()->MeanFaceCoord, &VampireFaceOffsetCoord, &vampMain, 0, 0.0f);
+            BSFaceGenManager::SetFaceCoordAttribute(&vampMain, FANATT_AGE, FANTYPE_GEO, fNewGeo);
+            BSFaceGenManager::SetFaceCoordAttribute(&vampMain, FANATT_AGE, FANTYPE_TEX, fNewTex);
+            BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)GetFormRace()->MeanFaceCoord, &vampMain, &VampireFaceOffsetCoord);
+
+            // Morph the live head only by the delta from the previous scratchpad coordinate so repeated
+            // calls (e.g. cell re-entry on vampire NPCs or direct stage updates) never double-apply age.
+            FaceGenData meshDelta;
+            BSFaceGenManager::InitFaceGenCoord(&meshDelta);
+            BSFaceGenManager::OffsetFaceGenCoord(&prevVampOffset, &VampireFaceOffsetCoord, &meshDelta);
+            bool bHasGeoDelta = false;
+            for (UInt32 j = 0; j < 2 && !bHasGeoDelta; j++)
+            {
+                UInt32 uiRows = meshDelta[0][j].numRows();
+                UInt32 uiCols = meshDelta[0][j].numCols();
+                for (UInt32 r = 0; r < uiRows && !bHasGeoDelta; r++)
+                    for (UInt32 c = 0; c < uiCols && !bHasGeoDelta; c++)
+                        if (meshDelta[0][j][r][c] != 0.0f)
+                            bHasGeoDelta = true;
+            }
+            if (bHasGeoDelta)
+            {
+#if OBLIVION_VERSION >= OBLIVION_1_2_0214 // 1.2 addition
+                BSFaceGenModelMap::AccessCrit.Lock();
+#endif
+                NiNode* pfacenode = (NiNode*)(BSFaceGenNiNode*)spHeadBiped;
+                if (pfacenode)
+                {
+                    for (UInt32 n = 2; n; n--)
+                    {
+                        if (pfacenode)
+                        {
+                            UInt32 isizeArray = pfacenode->GetArrayCount();
+                            for (UInt32 ichild = 0; ichild < isizeArray; ichild++)
+                            {
+                                NiAVObject* pobj = pfacenode->GetAt(ichild);
+                                if (!pobj)
+                                    continue;
+                                NiTriBasedGeom* ptri = pobj->IsTriBasedGeom();
+                                if (!ptri)
+                                    continue;
+                                BSFaceGenModelExtraData* pmodelExtraData = BSFaceGenManager::GetFaceGenModelExtraData(ptri);
+                                if (!pmodelExtraData || !pmodelExtraData->GetModel())
+                                    continue;
+                                pmodelExtraData->GetModel()->ApplyCoordinateToExistingMesh(&meshDelta, ptri, 1.0f, 0);
+                                if (ptri->GetName() && !strcmp(ptri->GetName(), "FaceGenHair"))
+                                {
+                                    float length = fHairLength;
+                                    BSFaceGenManager::ApplyHairMorph(ptri, length);
+                                }
+                            }
+                            pfacenode = (NiNode*)(BSFaceGenNiNode*)spHeadSkinned;
+                        }
+                    }
+                }
+#if OBLIVION_VERSION >= OBLIVION_1_2_0214 // 1.2 addition
+                BSFaceGenModelMap::AccessCrit.Unlock();
+#endif
+            }
+        }
+    }
+#else
     BSFaceGenManager::InitFaceGenCoord((FaceGenData*)VampireFaceOffsetCoord);
     float fMin = 0.0f;
 #if OBLIVION_VERSION < OBLIVION_1_2_0214 || defined(XENON)
@@ -2074,22 +2176,10 @@ void TESNPC::SetVampirismEffect(float afAmount)
         float fNew = (float)((fvalue - fMin) * fScale + fMin);
         BSFaceGenManager::SetFaceCoordValue((FaceGenData*)VampireFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i, fNew);
     }
-#ifdef VIBLIVION
-    // Only apply the vampire age offset while vampirism is active so curing/reverting (afAmount == 0)
-    // never truncates, clamps, or re-projects the base RaceFaceOffsetCoord.
-    if (afAmount > 0.0f && GetActorValue(ActorValue::VAMPIRISM) != 0)
-    {
-        FaceGenData tempcoord;
-        GetFaceCoord(tempcoord);
-        float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
-        SetAge((SInt32)((afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
-    }
-#else
     FaceGenData tempcoord;
     GetFaceCoord(tempcoord);
     float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     SetAge((SInt32)((afAmount / 100.0f) * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
-#endif
 #else
     double fScale = (afAmount - fMin) / (100.0f - fMin);
     for (SInt32 i = 0; i < 31; i++)
@@ -2097,17 +2187,6 @@ void TESNPC::SetVampirismEffect(float afAmount)
         float fvalue = BSFaceGenManager::GetFaceCoordValue(pVampire, FANTYPE_TEX, FANSYMM_SYMM, i);
         BSFaceGenManager::SetFaceCoordValue((FaceGenData*)VampireFaceOffsetCoord, FANTYPE_TEX, FANSYMM_SYMM, i, (float)((fvalue - fMin) * fScale + fMin));
     }
-#ifdef VIBLIVION
-    // Only apply the vampire age offset while vampirism is active so curing/reverting (afAmount == 0)
-    // never truncates, clamps, or re-projects the base RaceFaceOffsetCoord.
-    if (afAmount > 0.0f && GetActorValue(ActorValue::VAMPIRISM) != 0)
-    {
-        FaceGenData tempcoord;
-        GetFaceCoord(tempcoord);
-        float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
-        SetAge((SInt32)(afAmount / 100.0f * TESNPC::iVampirismAgeOffset.uValue.i + fAge));
-    }
-#else
     FaceGenData tempcoord;
     GetFaceCoord(tempcoord);
     float fAge = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
@@ -2885,6 +2964,10 @@ void TESNPC::LoadFaceGen(Character* apCharacter)
         }
         pPlayer->SetFirstPerson(!b3rdPerson);
     }
+#ifdef VIBLIVION
+    // Keep the scratchpad aligned with the head that LoadFaceGen just built from RaceFaceOffsetCoord.
+    BSFaceGenManager::CopyFaceGenCoord(&RaceFaceOffsetCoord, &VampireFaceOffsetCoord);
+#endif
     SetActorValue(ActorValue::VAMPIRISM, iVampire);
 }
 
