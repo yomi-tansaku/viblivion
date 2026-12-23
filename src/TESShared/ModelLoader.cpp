@@ -5626,6 +5626,13 @@ ModelLoader::~ModelLoader()
 // FUNCTION PC1.2.1 0x00438060 XB1.2.1 0x821531B0 PC1.2 0x00437E00 PC1.1 - PC1.0 - XB1.0 -.
 void ModelLoader::QueueReference(TESObjectREFR* apRef, IO_TASK_PRIORITY aePriority)
 {
+#ifdef VIBLIVION
+    // Restore the pre-1.2 guards so refs that kept their 3D (e.g. followers during fast travel) are not re-queued.
+    if (!apRef || apRef->GetDeleted())
+        return;
+    if (apRef->Get3D() && !apRef->HasTemp3D())
+        return;
+#endif
     if (pSaveLoadGame->GetLoading() && !pSaveLoadGame->GetAllowChanges())
         return;
     if (apRef->IsMarker() && apRef->GetObjectReference()->GetFormType() != LIGH_ID)

@@ -1885,6 +1885,24 @@ void TESNPC::InitHead(BSFaceGenNiNode*& apOutNodeBiped, BSFaceGenNiNode*& apOutN
     }
 }
 
+#ifdef VIBLIVION
+void RecurseAndRemoveObjectsFromPalette(NiAVObject* apObject, NiAVObjectPalette* apPalette);
+
+static void DetachExistingFaceNodes(NiNode* apParent, NiAVObject* apKeep, NiAVObjectPalette* apPalette, const char* apName)
+{
+    for (UInt32 i = apParent->GetArrayCount(); i-- > 0; )
+    {
+        NiAVObject* pExisting = apParent->GetAt(i);
+        if (pExisting && pExisting != apKeep && pExisting->GetName() && !strcmp(pExisting->GetName(), apName))
+        {
+            if (apPalette)
+                RecurseAndRemoveObjectsFromPalette(pExisting, apPalette);
+            apParent->DetachChildAt(i);
+        }
+    }
+}
+#endif
+
 // Name & args src: OR PDB.
 // FUNCTION PC1.2.1 0x00528A10 XB1.2.1 0x82276B50 PC1.2 0x00528740 PC1.1 0x0051CC00 PC1.0 0x0051D020 XB1.0 ?.
 void TESNPC::AttachHead(TESObjectREFR* apRef, BipedAnim* apBipedAnim, BSFaceGenNiNode* apOutNodeBiped, BSFaceGenNiNode* apOutNodeSkinned)
@@ -1904,6 +1922,10 @@ void TESNPC::AttachHead(TESObjectREFR* apRef, BipedAnim* apBipedAnim, BSFaceGenN
     {
         if (apOutNodeBiped)
         {
+#ifdef VIBLIVION
+            // Detach any face node already on the head bone so AttachHead cannot stack duplicate faces.
+            DetachExistingFaceNodes(pHeadNode, apOutNodeBiped, ptmpPal, "BSFaceGenNiNodeBiped");
+#endif
             if (apOutNodeBiped->GetAnimationData())
             {
                 if (apRef->GetHealth() <= 0.0f)
@@ -1921,6 +1943,9 @@ void TESNPC::AttachHead(TESObjectREFR* apRef, BipedAnim* apBipedAnim, BSFaceGenN
         }
         if (apOutNodeSkinned)
         {
+#ifdef VIBLIVION
+            DetachExistingFaceNodes(pnodeBase, apOutNodeSkinned, ptmpPal, "BSFaceGenNiNodeSkinned");
+#endif
             NiAVObject* pobjTemp;
             if (apOutNodeSkinned->GetArrayCount() > 0 && (pobjTemp = apOutNodeSkinned->m_kChildren.GetAt(0)) != 0 && pobjTemp->GetProperty(NiProperty::TEXTURING))
             {
