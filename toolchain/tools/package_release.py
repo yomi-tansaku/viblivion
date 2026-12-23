@@ -216,7 +216,7 @@ def main():
             HOW_TO[family].format(version=a.version, platform=a.platform))
 
         if a.platform.startswith('linux'):
-            run('strip', os.path.join(stage, exe))
+            pass  # THROWAWAY DEBUG: keep symbols and DWARF info for gdb backtraces
         elif a.platform == 'macos-arm64':
             run('strip', '-S', os.path.join(stage, exe))   # debug map: object paths of the build machine
             bundle_macos(stage, lic)
