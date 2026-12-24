@@ -537,9 +537,19 @@ static void RaceSexPreserveAgeFloor(FaceGenData& arCoord, float afOrigAgeGeo)
     if (afOrigAgeGeo < 15.0f || afOrigAgeGeo > 65.0f)
         return;
     const float fAfterAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, FANATT_AGE, FANTYPE_GEO);
+    const double dFloor = floor((double)afOrigAgeGeo);
     if (afOrigAgeGeo > fAfterAgeGeo && (afOrigAgeGeo - fAfterAgeGeo) < 1e-3f &&
-        floor((double)fAfterAgeGeo) < floor((double)afOrigAgeGeo))
-        RaceSexApplySingleAttr(arCoord, FANATT_AGE, FANTYPE_GEO, afOrigAgeGeo + 1e-4f);
+        floor((double)fAfterAgeGeo) < dFloor)
+        RaceSexApplySingleAttr(arCoord, FANATT_AGE, FANTYPE_GEO, (float)dFloor + 1e-4f);
+}
+
+// Clamp hair RGB slider floats to [0, 1] and round to nearest byte so out-of-range tiles cannot wrap.
+static UInt32 RaceSexPackHairColor(float afR, float afG, float afB)
+{
+    const UInt32 uiR = (UInt32)(SInt32)(min(max(afR, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const UInt32 uiG = (UInt32)(SInt32)(min(max(afG, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const UInt32 uiB = (UInt32)(SInt32)(min(max(afB, 0.0f), 1.0f) * 255.0f + 0.5f);
+    return (uiB << 16) | (uiG << 8) | uiR;
 }
 #endif
 
@@ -1301,7 +1311,11 @@ void RaceSexMenu::CheckHairColorChange()
         float fcolorR = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
         float fcolorG = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
         float fcolorB = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+        UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
+#else
         UInt32 icolor = ((UInt8)(fcolorB * 255.0f) << 16) | ((UInt8)(fcolorG * 255.0f) << 8) | (UInt8)(fcolorR * 255.0f);
+#endif
         pTile = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sColor.uValue.str));
         pTile->Set(Tile::eUser13, 2.0f);
         if (icolor == uiHairColor[(SInt32)GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sColor.uValue.str))->GetFloat(Tile::eUser0)])
@@ -1845,8 +1859,7 @@ void RaceSexMenu::ChangeHairColor(bool abChangeName)
     float fcolorG = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
     float fcolorB = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
 #ifdef VIBLIVION
-    UInt32 icolor = ((UInt8)(SInt32)(fcolorB * 255.0f + 0.5f) << 16) | ((UInt8)(SInt32)(fcolorG * 255.0f + 0.5f) << 8)
-        | (UInt8)(SInt32)(fcolorR * 255.0f + 0.5f);
+    UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
 #else
     UInt32 icolor = ((UInt8)(fcolorB * 255.0f) << 16) | ((UInt8)(fcolorG * 255.0f) << 8) | (UInt8)(fcolorR * 255.0f);
 #endif
@@ -2052,9 +2065,8 @@ void RaceSexMenu::SliderRelease()
     float fGreen = RACESEX_ITEM(sHair, sGreen)->GetFloat(Tile::eUser0);
     float fBlue = RACESEX_ITEM(sHair, sBlue)->GetFloat(Tile::eUser0);
 #ifdef VIBLIVION
-    // Round slider floats to nearest byte so float round-trip error does not falsely trigger ChangeHairColor.
-    UInt32 uiColor = ((((UInt8)(SInt32)(fBlue * 255.0f + 0.5f) << 8) | (UInt8)(SInt32)(fGreen * 255.0f + 0.5f)) << 8)
-        | (UInt8)(SInt32)(fRed * 255.0f + 0.5f);
+    // Round and clamp slider floats so float error or out-of-range tiles do not falsely trigger ChangeHairColor.
+    UInt32 uiColor = RaceSexPackHairColor(fRed, fGreen, fBlue);
 #else
     UInt32 uiColor = ((((UInt8)(SInt32)(fBlue * 255.0f) << 8) | (UInt8)(SInt32)(fGreen * 255.0f)) << 8)
         | (UInt8)(SInt32)(fRed * 255.0f);
@@ -2159,11 +2171,15 @@ void RaceSexMenu::OnFaceSliderChange(SInt32 apChangedSlider)
     const float fOrigAgeGeo = (eType == FANTYPE_GEO)
         ? BSFaceGenManager::GetFaceCoordAttribute(&kData, FANATT_AGE, FANTYPE_GEO)
         : 0.0f;
+    const float fOrigGenderGeo = (eType == FANTYPE_GEO)
+        ? BSFaceGenManager::GetFaceCoordAttribute(&kData, FANATT_GENDER, FANTYPE_GEO)
+        : 0.0f;
     BSFaceGenManager::SetFaceCoordValue(&kData, eType, FANSYMM_SYMM, (UInt32)(pTile->GetFloat(Tile::eUser7) - 1.0f), fValue);
     if (eType == FANTYPE_GEO)
     {
-        // Keep shape sliders from drifting FANATT_AGE (and crossing 10-year detail DDS buckets).
+        // Keep shape sliders from drifting FANATT_AGE (10-year detail DDS buckets) or FANATT_GENDER (Complexion).
         RaceSexApplySingleAttr(kData, FANATT_AGE, FANTYPE_GEO, fOrigAgeGeo);
+        RaceSexApplySingleAttr(kData, FANATT_GENDER, FANTYPE_GEO, fOrigGenderGeo);
         RaceSexPreserveAgeFloor(kData, fOrigAgeGeo);
     }
 #else
@@ -2931,7 +2947,7 @@ Tile* RaceSexMenu::Create(bool abFirstTime)
             float fcolorG = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
             float fcolorB = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
 #ifdef VIBLIVION
-            UInt32 icolor = ((((UInt8)(SInt32)(fcolorB * 255.0f + 0.5f) << 8) | (UInt8)(SInt32)(fcolorG * 255.0f + 0.5f)) << 8) | (UInt8)(SInt32)(fcolorR * 255.0f + 0.5f);
+            UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
 #else
             UInt32 icolor = ((((UInt8)(SInt32)(fcolorB * 255.0f) << 8) | (UInt8)(SInt32)(fcolorG * 255.0f)) << 8) | (UInt8)(SInt32)(fcolorR * 255.0f);
 #endif
