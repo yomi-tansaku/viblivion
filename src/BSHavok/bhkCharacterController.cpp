@@ -1534,12 +1534,19 @@ void bhkCharacterController::UpdateDamage()
         bool bA = (uiFlags >> 8) & 1;
         if (!bA)
         {
+#ifdef VIBLIVION
+            // Move() ignores SUPPORT2 (0x200) while HK_CHARACTER_IN_AIR so wall/ledge grazes
+            // cannot re-ground a falling actor; match that here so those grazes do not wipe fDamageTime.
+            fDamageTime += StepInfo.m_deltaTime;
+            return;
+#else
             bool bB = (uiFlags >> 9) & 1;
             if (!bB)
             {
                 fDamageTime += StepInfo.m_deltaTime;
                 return;
             }
+#endif
         }
     }
     fDamageTime = 0.0f;
@@ -2083,6 +2090,17 @@ hkRigidBody* gElevator;
 float gHeightOfFloor;
 // Mass below which a pushed debris body does not move the character.
 
+#ifdef VIBLIVION
+// True while meaningful external knockback/push (damage, traps, explosions, heavy NPC shoves) is active.
+// fKnockbackTime defaults to 1.0s and decays linearly, so gating by current push speed (> 0.5 hk/s) avoids
+// fighting knockback while restoring stair handling once the shove fades out.
+static inline bool IsActivePush(float afVelocityTime, const hkVector4& arVelocityMod)
+{
+    return afVelocityTime > 0.0f
+        && (afVelocityTime * afVelocityTime * arVelocityMod.lengthSquared3()) > 0.25f;
+}
+#endif
+
 // Per-contact constraint pass of the character proxy. The surface normal starts as the up vector; for the second
 // shape the two capsule ends are found (and drawn). Each contact may first probe straight down for a keyframed body
 // the character stands on (picking the highest hit that is not a ladder material), then has its constraint adjusted
@@ -2312,6 +2330,22 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
             bool bnotStep = NotStep(rpnt);
             if (bnotStep)
             {
+#ifdef VIBLIVION
+                if (!QCheckSupport() && bblockWall && GetState() == HK_CHARACTER_ON_GROUND && !GetFlag(JUMPING) && !QUseZ())
+                {
+                    // Flatten unwalkable walls in place when grounded instead of appending a second plane,
+                    // keeping the 4-plane simplex solver free of redundant slanted+vertical wall conflicts.
+                    float fplaneW = pConstraint->m_plane(3);
+                    pConstraint->m_plane(2) = 0.0f;
+                    if (pConstraint->m_plane.lengthSquared3() > 1e-6f)
+                        pConstraint->m_plane.normalize3();
+                    pConstraint->m_plane(3) = fplaneW;
+                    if (fsurfaceVerticalComponent < 0.20000000298023224f)
+                        continue;
+                    inumInvalid++;
+                }
+                else
+#endif
                 if (inewConstraintsAdded < 4 && bblockWall)
                 {
                     // Too steep to walk: add a vertical wall constraint next to this one.
@@ -2335,15 +2369,44 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
                     pConstraint->m_dynamicFriction = 0.0f;
                 iFlags |= 0x404;
 #ifdef VIBLIVION
+                hkCharacterProxy* pProxy = static_cast<hkCharacterProxy*>(phkObject);
+                float fpenetration = 0.0f;
+                if (!QCheckSupport() && pProxy)
+                {
+                    // extractSurfaceConstraintInfo already clamped negative m_plane(3) to 0 and added
+                    // outward recovery velocity along the riser normal; read raw distance from rpnt instead.
+                    float frawPlaneDist = rpnt.m_contact.getDistance() - pProxy->m_keepDistance;
+                    if (frawPlaneDist < -HK_REAL_EPSILON)
+                    {
+                        fpenetration = -frawPlaneDist;
+                        if (fpenetration > 1.0f)
+                            fpenetration = 1.0f;
+                        if (pbody->getMotionType() == hkMotion::MOTION_FIXED)
+                            pConstraint->m_velocity.setZero4();
+                    }
+                }
                 if ((iFlags & 8) != 0)
                 {
-                    float fpenetration = -pConstraint->m_plane.getSimdAt(3);
-                    if (fpenetration < 0.0f)
-                        fpenetration = 0.0f;
                     tempSupportNormal(2) = 1.0f;
                     tempSupportNormal.normalize3();
-                    pConstraint->m_plane = tempSupportNormal;
-                    pConstraint->m_velocity(2) += fpenetration * 5.0f + 1.5f;
+                    // During Integrate, tilt the step plane upward (preserving plane distance w) instead of
+                    // flattening it into a vertical wall, and apply only penetration-proportional lift (no +1.5f hop)
+                    // so stairs remain climbable smoothly without sideways deflection while TryStepUpProbe handles tall risers.
+                    // Only tilt/lift opposing risers (not trailing tread lips when descending stairs), and skip while
+                    // being pushed by damage/traps/explosions so knockback isn't deflected upward.
+                    hkVector4 kMoveHoriz = OutVelocity;
+                    kMoveHoriz(2) = 0.0f;
+                    const bool bOpposingRiser = (kMoveHoriz.lengthSquared3() < 1e-6f)
+                        || (rpnt.m_contact.getSeparatingNormal().dot3(kMoveHoriz) < 0.0f);
+                    if (!QCheckSupport() && !IsActivePush(fVelocityTime, VelocityMod) && bOpposingRiser
+                        && GetState() == HK_CHARACTER_ON_GROUND && !GetFlag(JUMPING) && !QUseZ())
+                    {
+                        float fplaneW = pConstraint->m_plane(3);
+                        pConstraint->m_plane = tempSupportNormal;
+                        pConstraint->m_plane(3) = fplaneW;
+                        if (fpenetration > 0.0f)
+                            pConstraint->m_velocity(2) += fpenetration * 5.0f;
+                    }
                 }
                 else
                 {
@@ -2690,6 +2753,345 @@ void bhkCharacterController::SetVelocityModifier(const NiPoint3& arVelocity, flo
     }
 }
 
+#ifdef VIBLIVION
+// Solid static/keyframed filter for sweep-based step-up and ground-snap probes.
+// Excludes actors/creatures (L_BIPED, L_CHARCONTROLLER), dynamic clutter/props, water, and triggers.
+static bool IsWalkableSweepHit(const hkRootCdPoint& arHit)
+{
+    const hkCollidable* pColl = arHit.m_rootCollidableB;
+    if (!pColl)
+        return false;
+    hkRigidBody* pBody = hkGetRigidBody(pColl);
+    if (!pBody || pBody->getMotionType() < hkMotion::MOTION_KEYFRAMED)
+        return false;
+    switch (CFilter(pColl->getCollisionFilterInfo()).GetLayer())
+    {
+    case L_CLUTTER:
+    case L_WEAPON:
+    case L_PROJECTILE:
+    case L_SPELL:
+    case L_BIPED:
+    case L_PROPS:
+    case L_WATER:
+    case L_TRIGGER:
+    case L_NONCOLLIDABLE:
+    case L_CLOUDTRAP:
+    case L_PORTAL:
+    case L_CHARCONTROLLER:
+    case L_AVOIDBOX:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static bool FindClosestWalkableCastHit(const hkAllCdPointCollector& arCollector, const hkVector4& arCastDir, float afMaxDot, hkRootCdPoint& arOutHit)
+{
+    bool bFound = false;
+    float fBestFrac = 2.0f;
+    const hkArray<hkRootCdPoint>& rHits = arCollector.getHits();
+    for (int i = 0; i < rHits.getSize(); i++)
+    {
+        const hkRootCdPoint& rHit = rHits[i];
+        if (!IsWalkableSweepHit(rHit))
+            continue;
+        if (rHit.m_contact.getSeparatingNormal().dot3(arCastDir) >= afMaxDot)
+            continue;
+        float fFrac = rHit.m_contact.getDistance();
+        if (fFrac < fBestFrac)
+        {
+            fBestFrac = fFrac;
+            arOutHit = rHit;
+            bFound = true;
+        }
+    }
+    return bFound;
+}
+
+// Accepts walkable landing normals directly, or verifies via a short local-space downward ray
+// slightly past a rounded capsule/convex corner that the surface ahead is a walkable tread within step height.
+static bool VerifyLandingFaceWalkable(const hkRootCdPoint& arDropHit, const hkVector4& arHorizDir, float afBaseZ, float afStepHeight, float afMaxSlopeCos)
+{
+    if (arDropHit.m_contact.getSeparatingNormal()(2) >= afMaxSlopeCos)
+        return true;
+    const hkCollidable* pColl = arDropHit.m_rootCollidableB;
+    hkRigidBody* pBody = pColl ? hkGetRigidBody(pColl) : 0;
+    const hkShape* pShape = pColl ? pColl->getShape() : 0;
+    if (!pBody || !pShape)
+        return false;
+    hkVector4 kContactPos = arDropHit.m_contact.getPosition();
+    hkVector4 kRayFrom = kContactPos;
+    kRayFrom(0) += arHorizDir(0) * 0.45f;
+    kRayFrom(1) += arHorizDir(1) * 0.45f;
+    float fMaxRayZ = afBaseZ + afStepHeight + 0.5f;
+    float fLocalRayZ = kContactPos(2) + 1.0f;
+    kRayFrom(2) = (fLocalRayZ < fMaxRayZ) ? fLocalRayZ : fMaxRayZ;
+    hkVector4 kRayTo = kRayFrom;
+    kRayTo(2) = afBaseZ - 0.1f;
+    hkTransform kTransform = pBody->getTransform();
+    hkShapeRayCastInput rci;
+    rci.m_filterInfo = 0;
+    rci.m_rayShapeCollectionFilter = 0;
+    rci.m_from.setTransformedInversePos(kTransform, kRayFrom);
+    rci.m_to.setTransformedInversePos(kTransform, kRayTo);
+    hkShapeRayCastOutput rco;
+    rco.m_hitFraction = 1.0f;
+    pShape->castRay(rci, rco);
+    if (!rco.hasHit())
+        return false;
+    hkVector4 kWorldNorm;
+    kWorldNorm.setRotatedDir(kTransform.getRotation(), rco.m_normal);
+    kWorldNorm.normalize3();
+    if (kWorldNorm(2) < 0.0f)
+        kWorldNorm.setNeg4(kWorldNorm);
+    float fHitZ = kRayFrom(2) + (kRayTo(2) - kRayFrom(2)) * rco.m_hitFraction;
+    return kWorldNorm(2) >= afMaxSlopeCos && fHitZ > afBaseZ + 0.005f && fHitZ <= afBaseZ + afStepHeight + 0.05f;
+}
+
+// OpenMW-style 3-cast step-up probe (lift -> advance -> drop) using the controller's own shape phantom.
+static bool TryStepUpProbe(hkShapePhantom* apPhantom, hkCharacterProxy* apProxy, bhkWorld* apWorld,
+    const hkVector4& arStartPos, const hkVector4& arRemainHoriz, float afStepHeight, float afMaxSlopeCos,
+    hkVector4& arOutLandingPos, float* apOutAdvanceFrac = 0)
+{
+    if (!apPhantom || !apProxy || afStepHeight <= 0.01f)
+        return false;
+    hkVector4 kHorizDir = arRemainHoriz;
+    kHorizDir(2) = 0.0f;
+    float fHorizLenSq = kHorizDir.lengthSquared3();
+    if (fHorizLenSq < 1e-6f)
+        return false;
+    float fHorizLen = sqrtf(fHorizLenSq);
+    kHorizDir.mul4(1.0f / fHorizLen);
+
+    const float fkeepDist = apProxy->m_keepDistance;
+    const float fkeepTol = fkeepDist + apProxy->m_keepContactTolerance;
+    hkLinearCastInput castInput;
+    castInput.m_startPointTolerance = 0.01f;
+    castInput.m_maxExtraPenetration = 0.01f;
+    hkAllCdPointCollector castCollector;
+    hkAllCdPointCollector startCollector;
+    hkVector4 kUpDir;
+    kUpDir.set(0.0f, 0.0f, 1.0f, 0.0f);
+    hkVector4 kDownDir;
+    kDownDir.set(0.0f, 0.0f, -1.0f, 0.0f);
+
+    bool bSuccess = false;
+    float fAdvanceFrac = 1.0f;
+    if (apWorld)
+        apWorld->MarkForWrite();
+
+    do
+    {
+        // 1. Lift up by fStepHeight, stopping cleanly below ceilings/overhangs.
+        hkVector4 kLiftTo = arStartPos;
+        kLiftTo(2) += afStepHeight;
+        castInput.m_to = kLiftTo;
+        castCollector.reset();
+        apPhantom->setPositionAndLinearCast(arStartPos, castInput, castCollector, 0);
+        float fLiftFrac = 1.0f;
+        hkRootCdPoint kHit;
+        if (FindClosestWalkableCastHit(castCollector, kUpDir, -0.1f, kHit))
+        {
+            fLiftFrac = kHit.m_contact.getDistance() - (0.05f / afStepHeight);
+            if (fLiftFrac < 0.0f)
+                fLiftFrac = 0.0f;
+        }
+        float fActualLift = fLiftFrac * afStepHeight;
+        if (fActualLift < 0.05f)
+            break;
+        hkVector4 kLiftedPos = arStartPos;
+        kLiftedPos(2) += fActualLift;
+
+        // 2. Advance horizontally along the blocked remainder; abort if deeply blocked or embedded.
+        hkVector4 kAdvanceTo;
+        kAdvanceTo.setAdd4(kLiftedPos, arRemainHoriz);
+        castInput.m_to = kAdvanceTo;
+        castCollector.reset();
+        startCollector.reset();
+        apPhantom->setPositionAndLinearCast(kLiftedPos, castInput, castCollector, &startCollector);
+        bool bPenetrating = false;
+        const hkArray<hkRootCdPoint>& rStartHits = startCollector.getHits();
+        for (int i = 0; i < rStartHits.getSize(); i++)
+        {
+            if (IsWalkableSweepHit(rStartHits[i]) && rStartHits[i].m_contact.getDistance() < -0.15f)
+            {
+                bPenetrating = true;
+                break;
+            }
+        }
+        if (bPenetrating)
+            break;
+        fAdvanceFrac = 1.0f;
+        if (FindClosestWalkableCastHit(castCollector, kHorizDir, -0.1f, kHit))
+        {
+            // Cap pullback at 10% of step length so small high-FPS steps aren't aborted early.
+            float fAdvancePullback = fHorizLen * 0.1f;
+            if (fAdvancePullback > 0.02f)
+                fAdvancePullback = 0.02f;
+            fAdvanceFrac = kHit.m_contact.getDistance() - (fAdvancePullback / fHorizLen);
+            if (fAdvanceFrac < 0.25f)
+                break;
+        }
+        if (fAdvanceFrac * fHorizLen < 0.001f)
+            break;
+        hkVector4 kAdvancedPos;
+        kAdvancedPos.setAddMul4(kLiftedPos, arRemainHoriz, fAdvanceFrac);
+
+        // 3. Drop back down to rest at keepDistance above the step tread.
+        float fDropDist = fActualLift + fkeepDist;
+        hkVector4 kDropTo = kAdvancedPos;
+        kDropTo(2) -= fDropDist;
+        castInput.m_to = kDropTo;
+        castCollector.reset();
+        apPhantom->setPositionAndLinearCast(kAdvancedPos, castInput, castCollector, 0);
+        if (!FindClosestWalkableCastHit(castCollector, kDownDir, -0.01f, kHit))
+            break;
+        float fDropNormalZ = kHit.m_contact.getSeparatingNormal()(2);
+        float fPullback = (fDropNormalZ >= afMaxSlopeCos) ? (fkeepDist / fDropNormalZ) : fkeepDist;
+        if (fPullback > fkeepDist * 1.5f)
+            fPullback = fkeepDist * 1.5f;
+        float fAdjustedDrop = kHit.m_contact.getDistance() * fDropDist - fPullback;
+        if (fAdjustedDrop < 0.0f)
+            fAdjustedDrop = 0.0f;
+        arOutLandingPos = kAdvancedPos;
+        arOutLandingPos(2) -= fAdjustedDrop;
+        if (arOutLandingPos(2) <= arStartPos(2) + 0.003f || arOutLandingPos(2) > arStartPos(2) + afStepHeight + 0.05f)
+            break;
+        if (!VerifyLandingFaceWalkable(kHit, kHorizDir, arStartPos(2), afStepHeight, afMaxSlopeCos))
+            break;
+        bSuccess = true;
+    } while (false);
+
+    apPhantom->setPosition(bSuccess ? arOutLandingPos : arStartPos, fkeepTol);
+    if (apWorld)
+        apWorld->UnMarkForWrite();
+    if (bSuccess && apOutAdvanceFrac)
+        *apOutAdvanceFrac = fAdvanceFrac;
+    return bSuccess;
+}
+
+enum GroundSnapResult
+{
+    GSR_MISS = 0,
+    GSR_SNAPPED = 1,
+    GSR_EDGE_BLOCKED = 2,
+};
+
+// OpenMW-style downward ground-snap sweep (sStepSizeDown) to stay planted descending stairs/slopes
+// and drop cleanly off ledges taller than afStepDown. Active movement uses full snap (afSnapAlpha = 1.0f)
+// to avoid cumulative floating lag on long stairs; stationary settles pass a damped alpha and cap.
+static GroundSnapResult TryGroundSnapProbe(hkShapePhantom* apPhantom, hkCharacterProxy* apProxy, bhkWorld* apWorld,
+    const hkVector4& arStartPos, float afStepDown, float afMaxSlopeCos, float afSnapAlpha, float afMaxSnapDrop, hkVector4& arOutSnapPos)
+{
+    if (!apPhantom || !apProxy || afStepDown <= 0.01f)
+        return GSR_MISS;
+    const float fkeepDist = apProxy->m_keepDistance;
+    const float fkeepTol = fkeepDist + apProxy->m_keepContactTolerance;
+    const float fDropDist = afStepDown + fkeepDist;
+    hkVector4 kDownDir;
+    kDownDir.set(0.0f, 0.0f, -1.0f, 0.0f);
+    hkVector4 kDropTo = arStartPos;
+    kDropTo(2) -= fDropDist;
+
+    hkLinearCastInput castInput;
+    castInput.m_startPointTolerance = 0.01f;
+    castInput.m_maxExtraPenetration = 0.01f;
+    castInput.m_to = kDropTo;
+    hkAllCdPointCollector castCollector;
+
+    GroundSnapResult eResult = GSR_MISS;
+    if (apWorld)
+        apWorld->MarkForWrite();
+
+    apPhantom->setPositionAndLinearCast(arStartPos, castInput, castCollector, 0);
+    hkRootCdPoint kHit;
+    if (FindClosestWalkableCastHit(castCollector, kDownDir, -0.01f, kHit))
+    {
+        float fNormalZ = kHit.m_contact.getSeparatingNormal()(2);
+        float fHitDist = kHit.m_contact.getDistance() * fDropDist;
+        if (fNormalZ >= afMaxSlopeCos)
+        {
+            float fSnapDrop = fHitDist - (fkeepDist / fNormalZ);
+            if (fSnapDrop > 0.005f && fSnapDrop <= afStepDown + 0.01f)
+            {
+                if (fSnapDrop > 0.02f && afSnapAlpha < 1.0f)
+                {
+                    fSnapDrop *= afSnapAlpha;
+                    if (fSnapDrop > afMaxSnapDrop)
+                        fSnapDrop = afMaxSnapDrop;
+                }
+                arOutSnapPos = arStartPos;
+                arOutSnapPos(2) -= fSnapDrop;
+                eResult = GSR_SNAPPED;
+            }
+            else if (fHitDist <= fkeepDist + 0.15f)
+            {
+                eResult = GSR_EDGE_BLOCKED;
+            }
+        }
+        else
+        {
+            // Closest hit is a curved/conical tread lip (fNormalZ < afMaxSlopeCos).
+            // Reuse castCollector to check whether a walkable lower tread also lies within fDropDist
+            // (distinguishing stair descent from a steep cliff) so rounded hulls snap down smoothly too.
+            bool bHasWalkableBelow = false;
+            float fMaxWalkableDrop = afStepDown + 0.01f;
+            const hkArray<hkRootCdPoint>& rHits = castCollector.getHits();
+            for (int i = 0; i < rHits.getSize(); i++)
+            {
+                const hkRootCdPoint& rCandidate = rHits[i];
+                if (!IsWalkableSweepHit(rCandidate))
+                    continue;
+                float fCandNormZ = rCandidate.m_contact.getSeparatingNormal()(2);
+                if (fCandNormZ >= afMaxSlopeCos)
+                {
+                    float fCandDrop = rCandidate.m_contact.getDistance() * fDropDist - (fkeepDist / fCandNormZ);
+                    if (fCandDrop <= afStepDown + 0.01f)
+                    {
+                        bHasWalkableBelow = true;
+                        if (fCandDrop >= 0.0f && fCandDrop < fMaxWalkableDrop)
+                            fMaxWalkableDrop = fCandDrop;
+                    }
+                }
+            }
+            if (bHasWalkableBelow)
+            {
+                float fSnapDrop = fHitDist - fkeepDist;
+                if (fSnapDrop > fMaxWalkableDrop)
+                    fSnapDrop = fMaxWalkableDrop;
+                if (fSnapDrop > 0.005f && fSnapDrop <= afStepDown + 0.01f)
+                {
+                    if (fSnapDrop > 0.02f && afSnapAlpha < 1.0f)
+                    {
+                        fSnapDrop *= afSnapAlpha;
+                        if (fSnapDrop > afMaxSnapDrop)
+                            fSnapDrop = afMaxSnapDrop;
+                    }
+                    arOutSnapPos = arStartPos;
+                    arOutSnapPos(2) -= fSnapDrop;
+                    eResult = GSR_SNAPPED;
+                }
+                else
+                {
+                    eResult = GSR_EDGE_BLOCKED;
+                }
+            }
+            else if (fHitDist <= fkeepDist + 0.15f)
+            {
+                // Curved/conical hull is still grazing an upper stair-tread lip or steep face right underneath;
+                // do not snap through it and do not prematurely force HK_CHARACTER_IN_AIR.
+                eResult = GSR_EDGE_BLOCKED;
+            }
+        }
+    }
+
+    apPhantom->setPosition(eResult == GSR_SNAPPED ? arOutSnapPos : arStartPos, fkeepTol);
+    if (apWorld)
+        apWorld->UnMarkForWrite();
+    return eResult;
+}
+#endif
+
 // Per-frame character update. Without a world a still character just moves by the rotated velocity. Otherwise a long
 // step is split in two, the size change and turn advance, the velocity is put in Havok units in the character frame
 // (optionally pitched), the phantom transform follows the heading and roll, and the forward vector is refreshed. A
@@ -2890,7 +3292,10 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                 }
                 else
 #ifdef VIBLIVION
-                    bOnGround = bsupported || (((uiFlags & 0x200) != 0) && OutVelocity(2) >= -0.05f);
+                    // Only let SUPPORT2 maintain grounding while not already airborne; prevents falling
+                    // actors (especially at 120-240 FPS) from re-grounding off ledge-corner or wall grazes.
+                    bOnGround = bsupported
+                        || (GetState() != HK_CHARACTER_IN_AIR && ((uiFlags & 0x200) != 0) && OutVelocity(2) >= -0.05f);
 #else
                     bOnGround = bsupported | (((uiFlags & 0x200) ? true : false));
 #endif
@@ -2901,6 +3306,9 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
 #ifdef VIBLIVION
                 // Match 60 Hz semi-implicit Euler jump parabola (v0*t + 0.5*g*t^2 + 0.5*g*t*(1/60)) at higher FPS:
                 // pre-shift Integrate(dt) vertical velocity by 0.5*g*(1/60 - dt) and undo after Integrate if unblocked.
+                const bool bWasOnGround = bOnGround;
+                const hkVector4 kPreIntPos = pp ? pp->getPosition() : hkVector4Zero;
+                const hkVector4 kPreIntVel = rVelocity;
                 bool bAirEulerAdjust = false;
                 float fPreAirVelZ = 0.0f;
                 float fPostAirRestoreZ = 0.0f;
@@ -2939,7 +3347,11 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                 }
                 if (brunIntegrate)
                 {
+#ifdef VIBLIVION
+                    hkCharacterProxy_maxCastIterations = bSlowSolve ? 1 : 8;
+#else
                     hkCharacterProxy_maxCastIterations = bSlowSolve ? 1 : 4;
+#endif
                     Integrate(rStep);
                     hkCharacterProxy_maxCastIterations = 4;
 #ifdef VIBLIVION
@@ -2951,6 +3363,177 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                             vPost(2) += fPostAirRestoreZ;
                             pp->setLinearVelocity(vPost);
                             rVelocity(2) = vPost(2);
+                        }
+                    }
+                    // Prevent air control from sliding upward along steep unwalkable walls/cliffs while
+                    // still letting floor landings stop cleanly at 0.0f (do not restore negative fall speed).
+                    const bool bBeingPushed = IsActivePush(fVelocityTime, VelocityMod);
+                    if (pp && !bBeingPushed && GetState() == HK_CHARACTER_IN_AIR && !QUseZ() && !QIsSwimming() && !QIsFlying()
+                        && !gElevator && !QOnElevator())
+                    {
+                        hkVector4 vPost = pp->getLinearVelocity();
+                        const float fMaxUpZ = (kPreIntVel(2) > 0.0f) ? kPreIntVel(2) : 0.0f;
+                        if (vPost(2) > fMaxUpZ)
+                        {
+                            vPost(2) = fMaxUpZ;
+                            pp->setLinearVelocity(vPost);
+                            rVelocity(2) = vPost(2);
+                        }
+                        // Fire fall damage when slamming onto a slope/floor that drops vertical speed below
+                        // QJumpFallVelocityMin() without yet setting SUPPORT (e.g., SLIDING steep terrain).
+                        const float fFallVelMin = QJumpFallVelocityMin();
+                        if (!bsupported && fDamageTime > 0.0f && -kPreIntVel(2) >= fFallVelMin && -vPost(2) < fFallVelMin)
+                        {
+                            const hkArray<hkRootCdPoint>& rManifold = pp->getManifold();
+                            for (int i = 0; i < rManifold.getSize(); i++)
+                            {
+                                const hkRootCdPoint& rPt = rManifold[i];
+                                if (IsWalkableSweepHit(rPt) && rPt.m_contact.getSeparatingNormal()(2) >= 0.35f)
+                                {
+                                    SetHitDamage(true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Skip step-up and ground-snap probes while swimming, flying, jumping, on keyframed elevators,
+                    // or being pushed by damage/traps/explosions (VelocityMod / fVelocityTime).
+                    if (pp && spShapePhantom && !bSlowSolve && !bBeingPushed
+                        && bWasOnGround && GetState() == HK_CHARACTER_ON_GROUND
+                        && !GetFlag(JUMPING) && !QUseZ() && !QIsSwimming() && !QIsFlying()
+                        && !gElevator && !QOnElevator())
+                    {
+                        hkShapePhantom* pHkPhantom = GethkShapePhantom();
+                        hkVector4 kPostIntPos = pp->getPosition();
+                        bool bSteppedUp = false;
+                        if (!bStill)
+                        {
+                            hkVector4 kDesiredHoriz;
+                            kDesiredHoriz.setMul4(rStep.m_deltaTime, kPreIntVel);
+                            kDesiredHoriz(2) = 0.0f;
+                            hkVector4 kActualHoriz;
+                            kActualHoriz.setSub4(kPostIntPos, kPreIntPos);
+                            kActualHoriz(2) = 0.0f;
+                            float fDesiredLenSq = kDesiredHoriz.lengthSquared3();
+                            float fActualLenSq = kActualHoriz.lengthSquared3();
+                            if (fDesiredLenSq > 1e-5f && fActualLenSq < fDesiredLenSq * 0.85f)
+                            {
+                                const bool bAscendingWalkableSlope
+                                    = (kPostIntPos(2) - kPreIntPos(2) > 0.05f * sqrtf(fActualLenSq)) && !QStep() && bsupported && hkSupportNorm(2) >= fMaxSlope;
+                                hkVector4 kRemainHoriz;
+                                kRemainHoriz.setSub4(kDesiredHoriz, kActualHoriz);
+                                kRemainHoriz(2) = 0.0f;
+                                if ((!bAscendingWalkableSlope || fActualLenSq < fDesiredLenSq * 0.35f)
+                                    && kRemainHoriz.dot3(kDesiredHoriz) > 0.0f && kRemainHoriz.lengthSquared3() > 1e-5f)
+                                {
+                                    // Normalize desired horizontal direction so the opposing-contact check works
+                                    // consistently at walking speed, diagonal angles, and high FPS (120-240 Hz).
+                                    hkVector4 kDesiredDir;
+                                    kDesiredDir.setMul4(1.0f / sqrtf(fDesiredLenSq), kDesiredHoriz);
+                                    bool bBlockedBySteepContact = false;
+                                    const hkArray<hkRootCdPoint>& rManifold = pp->getManifold();
+                                    for (int i = 0; i < rManifold.getSize(); i++)
+                                    {
+                                        const hkRootCdPoint& rPt = rManifold[i];
+                                        if (!IsWalkableSweepHit(rPt))
+                                            continue;
+                                        const hkVector4& rNorm = rPt.m_contact.getSeparatingNormal();
+                                        if (rNorm(2) >= -0.01f && rNorm(2) < fMaxSlope && rNorm.dot3(kDesiredDir) < -0.15f)
+                                        {
+                                            bBlockedBySteepContact = true;
+                                            break;
+                                        }
+                                    }
+                                    if (bBlockedBySteepContact)
+                                    {
+                                        // Allow up to 2 bounded step-up iterations per sub-step for fast travel across
+                                        // long staircases (e.g., 30 FPS / horses), capping combined vertical gain at 1.5x fStepHeight.
+                                        hkVector4 kCurPos = kPostIntPos;
+                                        hkVector4 kIterRemain = kRemainHoriz;
+                                        const float fBaseZ = kPostIntPos(2);
+                                        const float fMaxTotalRise = fStepHeight * 1.5f;
+                                        for (int iStepIter = 0; iStepIter < 2; iStepIter++)
+                                        {
+                                            float fIterStepHeight = fStepHeight;
+                                            if (iStepIter > 0)
+                                            {
+                                                float fRiseBudget = fMaxTotalRise - (kCurPos(2) - fBaseZ);
+                                                if (fRiseBudget <= 0.05f)
+                                                    break;
+                                                if (fRiseBudget < fIterStepHeight)
+                                                    fIterStepHeight = fRiseBudget;
+                                            }
+                                            hkVector4 kStepLanding;
+                                            float fAdvanceFrac = 1.0f;
+                                            if (!TryStepUpProbe(pHkPhantom, pp, GetWorld(), kCurPos, kIterRemain, fIterStepHeight, fMaxSlope, kStepLanding, &fAdvanceFrac))
+                                                break;
+                                            hkVector4 kConsumed;
+                                            kConsumed.setSub4(kStepLanding, kCurPos);
+                                            kConsumed(2) = 0.0f;
+                                            kCurPos = kStepLanding;
+                                            bSteppedUp = true;
+                                            if (fAdvanceFrac >= 0.99f)
+                                                break;
+                                            kIterRemain.sub4(kConsumed);
+                                            kIterRemain(2) = 0.0f;
+                                            if (kIterRemain.dot3(kDesiredDir) <= 0.0f || kIterRemain.lengthSquared3() <= 1e-5f)
+                                                break;
+                                        }
+                                        if (bSteppedUp)
+                                        {
+                                            kPostIntPos = kCurPos;
+                                            pp->m_oldDisplacement.setZero4();
+                                            hkVector4 vRestore = kPreIntVel;
+                                            if (vRestore(2) < 0.0f)
+                                                vRestore(2) = 0.0f;
+                                            pp->setLinearVelocity(vRestore);
+                                            rVelocity = vRestore;
+                                            SetSupported(true);
+                                            SetCanJump(true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Skip ground snap when stationary and already supported. During active movement (!bStill),
+                        // snap fully (1.0f) to avoid cumulative floating lag on long stairs; when stationary in
+                        // hover (bStill && !bsupported), apply a gentler capped multi-frame taper (~3 frames at 60 Hz).
+                        if (!bSteppedUp && pp->getLinearVelocity()(2) <= 0.0f && !(bStill && bsupported))
+                        {
+                            float fStepDown = fStepHeight;
+                            if (fStepDown > 4.5f)
+                                fStepDown = 4.5f;
+                            float fSnapAlpha = 1.0f;
+                            float fMaxSnapDrop = fStepDown;
+                            if (bStill && rStep.m_deltaTime > 0.0f && rStep.m_deltaTime < 0.05f)
+                            {
+                                const float fFrames60 = rStep.m_deltaTime * 60.0f;
+                                fSnapAlpha = 1.0f - powf(0.5f, fFrames60);
+                                fMaxSnapDrop = 0.5f * fFrames60;
+                            }
+                            hkVector4 kSnapPos;
+                            GroundSnapResult eSnap = TryGroundSnapProbe(pHkPhantom, pp, GetWorld(), kPostIntPos, fStepDown, fMaxSlope, fSnapAlpha, fMaxSnapDrop, kSnapPos);
+                            if (eSnap == GSR_SNAPPED)
+                            {
+                                pp->m_oldDisplacement.setZero4();
+                                hkVector4 vPost = pp->getLinearVelocity();
+                                if (vPost(2) < 0.0f)
+                                    vPost(2) = 0.0f;
+                                pp->setLinearVelocity(vPost);
+                                rVelocity = vPost;
+                                SetSupported(true);
+                                SetCanJump(true);
+                            }
+                            else if (eSnap == GSR_MISS && !bsupported)
+                            {
+                                // Clear SUPPORT/SUPPORT2 for post-Move readers (e.g., Actor.cpp) and transition
+                                // to HK_CHARACTER_IN_AIR immediately; Move() resets SUPPORT2 and overwrites SUPPORT
+                                // at the start of the next sub-step, so clearing the flags alone would be ignored.
+                                SetSupported2(false);
+                                SetSupported(false);
+                                eWantState = HK_CHARACTER_IN_AIR;
+                                UpdateState();
+                            }
                         }
                     }
 #endif
