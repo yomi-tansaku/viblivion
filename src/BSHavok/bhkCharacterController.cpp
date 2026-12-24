@@ -2334,6 +2334,25 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
                 if (!QNoAcrobatics())
                     pConstraint->m_dynamicFriction = 0.0f;
                 iFlags |= 0x404;
+#ifdef VIBLIVION
+                if ((iFlags & 8) != 0)
+                {
+                    float fpenetration = -pConstraint->m_plane.getSimdAt(3);
+                    if (fpenetration < 0.0f)
+                        fpenetration = 0.0f;
+                    tempSupportNormal(2) = 1.0f;
+                    tempSupportNormal.normalize3();
+                    pConstraint->m_plane = tempSupportNormal;
+                    pConstraint->m_velocity(2) += fpenetration * 5.0f + 1.5f;
+                }
+                else
+                {
+                    tempSupportNormal(2) = 1.0f;
+                    tempSupportNormal.normalize3();
+                    if (!QNoFriction())
+                        pConstraint->m_extraDownStaticFriction = 5.770000457763672f;
+                }
+#else
                 if (!bFirstShape)
                 {
                     tempSupportNormal(2) = 1.0f;
@@ -2350,6 +2369,7 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
                     tempSupportNormal(2) = 1.0f;
                     tempSupportNormal.normalize3();
                 }
+#endif
             }
         }
         else
@@ -2869,7 +2889,11 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                     bOnGround = false;
                 }
                 else
+#ifdef VIBLIVION
+                    bOnGround = bsupported || (((uiFlags & 0x200) != 0) && OutVelocity(2) >= -0.05f);
+#else
                     bOnGround = bsupported | (((uiFlags & 0x200) ? true : false));
+#endif
                 SetSupported(bOnGround);
                 HK_TIMER_BEGIN("update character state", HK_NULL);
                 GetCurrentState()->Update(*this);

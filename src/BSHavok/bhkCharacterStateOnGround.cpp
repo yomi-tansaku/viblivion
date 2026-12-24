@@ -30,8 +30,13 @@ void bhkCharacterStateOnGround::Update(bhkCharacterController& arInput)
     bool bOnGround = (uiFlags >> 8) & 1;
     if (!bOnGround)
     {
+#ifdef VIBLIVION
+        if (bKillVelocityOnLaunch && arInput.OutVelocity(2) > 0.0f)
+            arInput.OutVelocity(2) = 0.0f;
+#else
         if (bKillVelocityOnLaunch)
             arInput.OutVelocity(2) = 0.0f;
+#endif
         arInput.eWantState = HK_CHARACTER_IN_AIR;
         arInput.UpdateState();
         bhkCharacterState* pState = arInput.GetCurrentState();
