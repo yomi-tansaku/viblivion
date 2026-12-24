@@ -516,14 +516,14 @@ static void RaceSexResetAttrAnchors(TESNPC* apNPC, const FaceGenData* apCoord, f
         return;
     }
     const float fSexOffset = apNPC->GetSexFaceOffset();
-    s_kRaceSexAgeAnchor.bValid = true;
-    s_kRaceSexAgeAnchor.fSlider = afAgeSlider;
-    s_kRaceSexAgeAnchor.fGeo = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_GEO);
-    s_kRaceSexAgeAnchor.fTex = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_TEX);
-    s_kRaceSexCompAnchor.bValid = true;
-    s_kRaceSexCompAnchor.fSlider = afCompSlider;
-    s_kRaceSexCompAnchor.fGeo = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_GEO) - fSexOffset;
-    s_kRaceSexCompAnchor.fTex = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_TEX) - fSexOffset;
+    const RaceSexAttrAnchor kAge = { true, afAgeSlider,
+        BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_GEO),
+        BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_TEX) };
+    const RaceSexAttrAnchor kComp = { true, afCompSlider,
+        BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_GEO) - fSexOffset,
+        BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_TEX) - fSexOffset };
+    s_kRaceSexAgeAnchor = kAge;
+    s_kRaceSexCompAnchor = kComp;
 }
 
 // Apply one FaceGen attribute while keeping the other strictly untouched, even if either is out of bounds.
@@ -561,21 +561,19 @@ static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTy
 static void RaceSexComputeSliderAttr(float afSlider, bool abRelative, const RaceSexAttrAnchor& arAnchor,
     float afLo, float afHi, float afSpan, float afCurGeo, float afCurTex, float& arNewGeo, float& arNewTex)
 {
-    // Slider ends stay absolute so the extremes remain reachable after coupled drift or out-of-bounds presets.
     const bool bUseAnchor = abRelative && arAnchor.bValid;
-    const bool bRel = bUseAnchor && afSlider > 0.0f && afSlider < 1.0f;
     const float fBaseGeo = bUseAnchor ? arAnchor.fGeo : afCurGeo;
     const float fBaseTex = bUseAnchor ? arAnchor.fTex : afCurTex;
-    const float fMinGeo = bRel ? min(afLo, fBaseGeo) : afLo;
-    const float fMaxGeo = bRel ? max(afHi, fBaseGeo) : afHi;
-    const float fMinTex = bRel ? min(afLo, fBaseTex) : afLo;
-    const float fMaxTex = bRel ? max(afHi, fBaseTex) : afHi;
-    float fNewGeo = bRel
-        ? (fBaseGeo + (afSlider - arAnchor.fSlider) * afSpan)
-        : FLerp(afLo, afHi, 0.0f, 1.0f, afSlider);
-    arNewGeo = min(max(fNewGeo, fMinGeo), fMaxGeo);
-    // Shift tex by the clamped geo delta so hitting a geo limit does not keep advancing tex.
-    arNewTex = min(max(fBaseTex - (fBaseGeo - arNewGeo), fMinTex), fMaxTex);
+    if (bUseAnchor && afSlider > 0.0f && afSlider < 1.0f)
+    {
+        arNewGeo = min(max(fBaseGeo + (afSlider - arAnchor.fSlider) * afSpan, min(afLo, fBaseGeo)), max(afHi, fBaseGeo));
+        // Shift tex by the clamped geo delta so hitting a geo limit does not keep advancing tex.
+        arNewTex = min(max(fBaseTex - (fBaseGeo - arNewGeo), min(afLo, fBaseTex)), max(afHi, fBaseTex));
+        return;
+    }
+    // Slider ends and non-relative calls stay absolute so min/max remain reachable.
+    arNewGeo = min(max(FLerp(afLo, afHi, 0.0f, 1.0f, afSlider), afLo), afHi);
+    arNewTex = min(max(fBaseTex - (fBaseGeo - arNewGeo), afLo), afHi);
 }
 
 // Keep an integer preset age from slipping below floor() due to float noise in a FaceGen basis step.
