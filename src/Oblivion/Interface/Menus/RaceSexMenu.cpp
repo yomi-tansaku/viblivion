@@ -530,6 +530,17 @@ static void RaceSexComputeSliderAttr(float afOldGeo, float afOldTex, float afSli
     // Shift tex by the clamped geo delta so hitting a geo limit does not keep advancing tex.
     arNewTex = min(max(afOldTex - (afOldGeo - arNewGeo), fMinTex), fMaxTex);
 }
+
+// Keep an integer preset age from slipping below floor() due to float noise in a FaceGen basis step.
+static void RaceSexPreserveAgeFloor(FaceGenData& arCoord, float afOrigAgeGeo)
+{
+    if (afOrigAgeGeo < 15.0f || afOrigAgeGeo > 65.0f)
+        return;
+    const float fAfterAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, FANATT_AGE, FANTYPE_GEO);
+    if (afOrigAgeGeo > fAfterAgeGeo && (afOrigAgeGeo - fAfterAgeGeo) < 1e-3f &&
+        floor((double)fAfterAgeGeo) < floor((double)afOrigAgeGeo))
+        RaceSexApplySingleAttr(arCoord, FANATT_AGE, FANTYPE_GEO, afOrigAgeGeo + 1e-4f);
+}
 #endif
 
 // Name src: OR PDB.
@@ -936,14 +947,8 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
         RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
         RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_TEX, fvalNewTex);
     }
-    // Keep an integer preset age from slipping below floor() due to float noise in the gender basis step.
-    if (!bApplyAge && bApplyComp && fOrigAgeGeo >= 15.0f && fOrigAgeGeo <= 65.0f)
-    {
-        const float fAfterAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
-        if (fOrigAgeGeo > fAfterAgeGeo && (fOrigAgeGeo - fAfterAgeGeo) < 1e-3f &&
-            floor((double)fAfterAgeGeo) < floor((double)fOrigAgeGeo))
-            RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_GEO, fOrigAgeGeo + 1e-4f);
-    }
+    if (!bApplyAge && bApplyComp)
+        RaceSexPreserveAgeFloor(tempcoord, fOrigAgeGeo);
 #else
     float fvalOldGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
@@ -2149,7 +2154,21 @@ void RaceSexMenu::OnFaceSliderChange(SInt32 apChangedSlider)
         fValue = MapRange(fRaw, 0.0f, 1.0f, -10.0f, 10.0f);
     }
     Tile* pTile = pMenuItems[apChangedSlider];
+#ifdef VIBLIVION
+    const FanTypeE eType = (FanTypeE)((SInt32)pTile->GetFloat(Tile::eUser8));
+    const float fOrigAgeGeo = (eType == FANTYPE_GEO)
+        ? BSFaceGenManager::GetFaceCoordAttribute(&kData, FANATT_AGE, FANTYPE_GEO)
+        : 0.0f;
+    BSFaceGenManager::SetFaceCoordValue(&kData, eType, FANSYMM_SYMM, (UInt32)(pTile->GetFloat(Tile::eUser7) - 1.0f), fValue);
+    if (eType == FANTYPE_GEO)
+    {
+        // Keep shape sliders from drifting FANATT_AGE (and crossing 10-year detail DDS buckets).
+        RaceSexApplySingleAttr(kData, FANATT_AGE, FANTYPE_GEO, fOrigAgeGeo);
+        RaceSexPreserveAgeFloor(kData, fOrigAgeGeo);
+    }
+#else
     BSFaceGenManager::SetFaceCoordValue(&kData, (FanTypeE)((SInt32)pTile->GetFloat(Tile::eUser8)), FANSYMM_SYMM, (UInt32)(pTile->GetFloat(Tile::eUser7) - 1.0f), fValue);
+#endif
     FaceGenData kParams;
     pNPC->GetFaceCoord(kParams);
     BSFaceGenManager::OffsetFaceGenCoord(&kParams, &kData, &kResult);
