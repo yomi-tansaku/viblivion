@@ -1,6 +1,9 @@
 // File src: OR PDB (W:/Altar/Oblivion/Sources/Oblivion/AI/MobileObject.cpp).
 #include "BSHavok/bhkBlendController.h"
 #include "BSHavok/bhkCharacterController.h"
+#ifdef VIBLIVION
+#include "BSHavok/bhkCharacterMovement.h"
+#endif
 #include "BSHavok/bhkWorld.h"
 #include "BSHavok/bhkWorldObject.h"
 #include "BSHavok/bhkConvert.h"
@@ -716,6 +719,9 @@ void MobileObject::SetPosition(const NiPoint3& arPos)
     if (pcon)
     {
         pcon->SetPosition(arPos);
+#ifdef VIBLIVION
+        bhkCharacterMovement::ResetCameraStepOffset(pcon);
+#endif
         hkCharacterProxy* object = (hkCharacterProxy*)pcon->GethkObject();
         if (object)
             object->setLinearVelocity(hkVector4Zero);

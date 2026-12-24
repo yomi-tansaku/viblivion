@@ -149,6 +149,10 @@
 				>
 			</File>
 			<File
+				RelativePath="bhkCharacterMovement.cpp"
+				>
+			</File>
+			<File
 				RelativePath="bhkCharacterPointCollector.cpp"
 				>
 			</File>

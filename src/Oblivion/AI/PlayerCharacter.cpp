@@ -7,6 +7,9 @@
 #include "OBSE/Hooks.h"
 #endif
 #include "BSHavok/bhkCharacterController.h"
+#ifdef VIBLIVION
+#include "BSHavok/bhkCharacterMovement.h"
+#endif
 #include "BSHavok/bhkCollisionObject.h"
 #include "BSHavok/bhkEntityListener.h"
 #include "BSHavok/bhkForceController.h"
@@ -10892,6 +10895,13 @@ void PlayerCharacter::UpdateCamera(bool abForce)
     NiMatrix3 cameraRot;
     NiMatrix3 rotMod;
     NiPoint3 currentPos;
+#ifdef VIBLIVION
+    Actor* pCamActor = GetHorse() ? static_cast<Actor*>(GetHorse()) : static_cast<Actor*>(this);
+    bhkCharacterController* pCamCtrl = pCamActor->GetCharController();
+    const bool bResetCamStep = abForce || IsDead(false) || !pCamCtrl
+        || pCamCtrl->QIsSwimming() || pCamCtrl->QIsFlying() || pCamCtrl->GetFlag(bhkCharacterController::JUMPING);
+    const float fStepCamOffsetZ = bhkCharacterMovement::UpdateCameraStepOffset(pCamCtrl, appTimer.GetSeconds(), bResetCamStep);
+#endif
     if (!b3rdPerson && !bVanityMode)
     {
         cameraRot.MakeZRotation(g_fCameraHeading);
@@ -10932,6 +10942,9 @@ void PlayerCharacter::UpdateCamera(bool abForce)
     else
     {
         NiPoint3 targetPos = Character::Get3D()->GetWorldTranslate();
+#ifdef VIBLIVION
+        targetPos.z += fStepCamOffsetZ;
+#endif
         if (bVanityMode)
         {
             float fPitch;
@@ -11016,6 +11029,10 @@ void PlayerCharacter::UpdateCamera(bool abForce)
         cameraRot.SetEntry(2, 1, rotMod.GetEntry(2, 0));
         cameraRot.SetEntry(2, 2, rotMod.GetEntry(2, 1));
     }
+#ifdef VIBLIVION
+    if (!b3rdPerson && !bVanityMode)
+        currentPos.z += fStepCamOffsetZ;
+#endif
     pWorldRoot->GetAt(0)->m_kLocal.m_Translate = currentPos;
     pWorldRoot->GetAt(0)->m_kLocal.m_Rotate = cameraRot;
     pWorldRoot->GetAt(0)->Update(0.0f, false);

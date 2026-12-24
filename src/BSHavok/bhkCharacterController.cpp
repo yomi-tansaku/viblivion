@@ -13,6 +13,9 @@
 #include "BSHavok/bhkCapsuleShape.h"
 #include "BSHavok/bhkCharacterController.h"
 #include "BSHavok/bhkCharacterListener.h"
+#ifdef VIBLIVION
+#include "BSHavok/bhkCharacterMovement.h"
+#endif
 #include "BSHavok/bhkCharacterState.h"
 #include "BSHavok/bhkCharacterStateFlying.h"
 #include "BSHavok/bhkCharacterStateInAir.h"
@@ -1534,12 +1537,19 @@ void bhkCharacterController::UpdateDamage()
         bool bA = (uiFlags >> 8) & 1;
         if (!bA)
         {
+#ifdef VIBLIVION
+            // Move() ignores SUPPORT2 (0x200) while HK_CHARACTER_IN_AIR so wall/ledge grazes
+            // cannot re-ground a falling actor; match that here so those grazes do not wipe fDamageTime.
+            fDamageTime += StepInfo.m_deltaTime;
+            return;
+#else
             bool bB = (uiFlags >> 9) & 1;
             if (!bB)
             {
                 fDamageTime += StepInfo.m_deltaTime;
                 return;
             }
+#endif
         }
     }
     fDamageTime = 0.0f;
@@ -2312,6 +2322,15 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
             bool bnotStep = NotStep(rpnt);
             if (bnotStep)
             {
+#ifdef VIBLIVION
+                if (!QCheckSupport() && bblockWall && GetState() == HK_CHARACTER_ON_GROUND && !GetFlag(JUMPING) && !QUseZ())
+                {
+                    if (bhkCharacterMovement::FlattenWallConstraint(pConstraint, fsurfaceVerticalComponent))
+                        continue;
+                    inumInvalid++;
+                }
+                else
+#endif
                 if (inewConstraintsAdded < 4 && bblockWall)
                 {
                     // Too steep to walk: add a vertical wall constraint next to this one.
@@ -2334,6 +2353,12 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
                 if (!QNoAcrobatics())
                     pConstraint->m_dynamicFriction = 0.0f;
                 iFlags |= 0x404;
+#ifdef VIBLIVION
+                bhkCharacterMovement::AdjustStepConstraint(static_cast<hkCharacterProxy*>(phkObject), rpnt, pbody,
+                    pConstraint, tempSupportNormal, OutVelocity, iFlags, QCheckSupport(), QNoFriction(),
+                    bhkCharacterMovement::IsActivePush(fVelocityTime, VelocityMod), GetState(),
+                    GetFlag(JUMPING) != 0, QUseZ());
+#else
                 if (!bFirstShape)
                 {
                     tempSupportNormal(2) = 1.0f;
@@ -2350,6 +2375,7 @@ void bhkCharacterController::processConstraintsCallback(const hkArray<hkRootCdPo
                     tempSupportNormal(2) = 1.0f;
                     tempSupportNormal.normalize3();
                 }
+#endif
             }
         }
         else
@@ -2869,7 +2895,16 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                     bOnGround = false;
                 }
                 else
+#ifdef VIBLIVION
+                    // Only let SUPPORT2 maintain grounding while not already airborne; prevents falling
+                    // actors (especially at 120-240 FPS) from re-grounding off ledge-corner or wall grazes.
+                    // Keep grounded while smoothly descending a virtual stair ramp past keepContactTolerance.
+                    bOnGround = bsupported
+                        || (GetState() != HK_CHARACTER_IN_AIR && ((uiFlags & 0x200) != 0) && OutVelocity(2) >= -0.05f)
+                        || (GetState() == HK_CHARACTER_ON_GROUND && bhkCharacterMovement::IsRampGliding(this));
+#else
                     bOnGround = bsupported | (((uiFlags & 0x200) ? true : false));
+#endif
                 SetSupported(bOnGround);
                 HK_TIMER_BEGIN("update character state", HK_NULL);
                 GetCurrentState()->Update(*this);
@@ -2877,6 +2912,9 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
 #ifdef VIBLIVION
                 // Match 60 Hz semi-implicit Euler jump parabola (v0*t + 0.5*g*t^2 + 0.5*g*t*(1/60)) at higher FPS:
                 // pre-shift Integrate(dt) vertical velocity by 0.5*g*(1/60 - dt) and undo after Integrate if unblocked.
+                const bool bWasOnGround = bOnGround;
+                const hkVector4 kPreIntPos = pp ? pp->getPosition() : hkVector4Zero;
+                const hkVector4 kPreIntVel = rVelocity;
                 bool bAirEulerAdjust = false;
                 float fPreAirVelZ = 0.0f;
                 float fPostAirRestoreZ = 0.0f;
@@ -2897,7 +2935,7 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                     ((hkCharacterProxy*)phkObject)->setLinearVelocity(rVelocity);
                 brunIntegrate = true;
 #ifdef VIBLIVION
-                if (bStill && GetState() != 2 && bsupported && pp->getManifold().getSize() <= LastManifold.getSize())
+                if (bStill && GetState() != 2 && bsupported && !bhkCharacterMovement::IsRampGliding(this) && pp->getManifold().getSize() <= LastManifold.getSize())
 #else
                 if (bStill && GetState() != 2 && pp->getManifold().getSize() <= LastManifold.getSize())
 #endif
@@ -2915,7 +2953,11 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                 }
                 if (brunIntegrate)
                 {
+#ifdef VIBLIVION
+                    hkCharacterProxy_maxCastIterations = bSlowSolve ? 1 : 8;
+#else
                     hkCharacterProxy_maxCastIterations = bSlowSolve ? 1 : 4;
+#endif
                     Integrate(rStep);
                     hkCharacterProxy_maxCastIterations = 4;
 #ifdef VIBLIVION
@@ -2929,6 +2971,9 @@ MOVE_RESULTS bhkCharacterController::Move(MoveData& arData)
                             rVelocity(2) = vPost(2);
                         }
                     }
+                    bhkCharacterMovement::ApplyPostIntegrateFixes(*this, pp, spShapePhantom ? GethkShapePhantom() : 0,
+                        GetWorld(), kPreIntPos, kPreIntVel, rVelocity, rStep.m_deltaTime, fStepHeight, fMaxSlope,
+                        bWasOnGround, bsupported, bStill, bSlowSolve, gElevator || QOnElevator());
 #endif
                 }
                 else
