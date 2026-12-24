@@ -317,6 +317,10 @@ static bool bRandomClicked;
 // GLOBAL PC1.2.1 0x00B3B4C9 XB1.2.1 ? PC1.2 0x00B3B4C9 PC1.1 0x00AFCA94 PC1.0 0x00AE3494 XB1.0 ?. Name src: OR PDB
 static bool bResetClicked;
 
+#ifdef VIBLIVION
+static void RaceSexClearAttrAnchors();
+#endif
+
 // FUNCTION PC1.2.1 0x005C4E40 XB1.2.1 0x8233D3D8 PC1.2 0x005C4CC0 PC1.1 0x005B6000 PC1.0 0x005B63C0 XB1.0 ?.
 RaceSexMenu::RaceSexMenu()
 {
@@ -348,6 +352,9 @@ RaceSexMenu::RaceSexMenu()
     iEyes = 0;
     fAge = 0.0f;
     fComp = 0.0f;
+#ifdef VIBLIVION
+    RaceSexClearAttrAnchors();
+#endif
     pNameTextField = new EditableTextField;
     pHelmet = 0;
     bResetClicked = false;
@@ -479,10 +486,45 @@ extern SettingT<GameSettingCollection> sNo;
 #ifdef VIBLIVION
 static bool s_bRaceSexApplyAge = true;
 static bool s_bRaceSexApplyComp = true;
-// Slider travel since the last apply; shape sliders drift FANATT_AGE/GENDER, so Age/Complexion move the face by delta.
 static bool s_bRaceSexRelative = false;
-static float s_fRaceSexAgeStep = 0.0f;
-static float s_fRaceSexCompStep = 0.0f;
+
+// Per-session Age/Complexion anchor so dragging into clamps and back is deterministic and lossless.
+struct RaceSexAttrAnchor
+{
+    bool bValid;
+    float fSlider;
+    float fGeo;
+    float fTex;
+};
+static RaceSexAttrAnchor s_kRaceSexAgeAnchor = { false, 0.0f, 0.0f, 0.0f };
+static RaceSexAttrAnchor s_kRaceSexCompAnchor = { false, 0.0f, 0.0f, 0.0f };
+
+static void RaceSexClearAttrAnchors()
+{
+    s_bRaceSexApplyAge = true;
+    s_bRaceSexApplyComp = true;
+    s_bRaceSexRelative = false;
+    s_kRaceSexAgeAnchor.bValid = false;
+    s_kRaceSexCompAnchor.bValid = false;
+}
+
+static void RaceSexResetAttrAnchors(TESNPC* apNPC, const FaceGenData* apCoord, float afAgeSlider, float afCompSlider)
+{
+    if (!apNPC || !apCoord)
+    {
+        RaceSexClearAttrAnchors();
+        return;
+    }
+    const float fSexOffset = apNPC->GetSexFaceOffset();
+    s_kRaceSexAgeAnchor.bValid = true;
+    s_kRaceSexAgeAnchor.fSlider = afAgeSlider;
+    s_kRaceSexAgeAnchor.fGeo = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_GEO);
+    s_kRaceSexAgeAnchor.fTex = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_AGE, FANTYPE_TEX);
+    s_kRaceSexCompAnchor.bValid = true;
+    s_kRaceSexCompAnchor.fSlider = afCompSlider;
+    s_kRaceSexCompAnchor.fGeo = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_GEO) - fSexOffset;
+    s_kRaceSexCompAnchor.fTex = BSFaceGenManager::GetFaceCoordAttribute(apCoord, FANATT_GENDER, FANTYPE_TEX) - fSexOffset;
+}
 
 // Apply one FaceGen attribute while keeping the other strictly untouched, even if either is out of bounds.
 static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTypeE aeType, float afTarget)
@@ -515,20 +557,25 @@ static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTy
     arCoord[aeType][0] += kStep[aeType][0] * fDelta;
 }
 
-// Compute geo/tex targets for Age or Complexion without popping out-of-bounds drift or desyncing tex on clamp.
-static void RaceSexComputeSliderAttr(float afOldGeo, float afOldTex, float afSlider, bool abRelative, float afStep,
-    float afLo, float afHi, float afSpan, float& arNewGeo, float& arNewTex)
+// Compute deterministic geo/tex targets from the session anchor so bouncing off a clamp loses zero travel.
+static void RaceSexComputeSliderAttr(float afSlider, bool abRelative, const RaceSexAttrAnchor& arAnchor,
+    float afLo, float afHi, float afSpan, float afCurGeo, float afCurTex, float& arNewGeo, float& arNewTex)
 {
-    // Slider ends stay absolute so the extremes remain reachable after coupled drift.
-    const bool bRel = abRelative && afSlider > 0.0f && afSlider < 1.0f;
-    const float fMinGeo = bRel ? min(afLo, afOldGeo) : afLo;
-    const float fMaxGeo = bRel ? max(afHi, afOldGeo) : afHi;
-    const float fMinTex = bRel ? min(afLo, afOldTex) : afLo;
-    const float fMaxTex = bRel ? max(afHi, afOldTex) : afHi;
-    float fNewGeo = bRel ? (afOldGeo + afStep * afSpan) : FLerp(afLo, afHi, 0.0f, 1.0f, afSlider);
+    // Slider ends stay absolute so the extremes remain reachable after coupled drift or out-of-bounds presets.
+    const bool bUseAnchor = abRelative && arAnchor.bValid;
+    const bool bRel = bUseAnchor && afSlider > 0.0f && afSlider < 1.0f;
+    const float fBaseGeo = bUseAnchor ? arAnchor.fGeo : afCurGeo;
+    const float fBaseTex = bUseAnchor ? arAnchor.fTex : afCurTex;
+    const float fMinGeo = bRel ? min(afLo, fBaseGeo) : afLo;
+    const float fMaxGeo = bRel ? max(afHi, fBaseGeo) : afHi;
+    const float fMinTex = bRel ? min(afLo, fBaseTex) : afLo;
+    const float fMaxTex = bRel ? max(afHi, fBaseTex) : afHi;
+    float fNewGeo = bRel
+        ? (fBaseGeo + (afSlider - arAnchor.fSlider) * afSpan)
+        : FLerp(afLo, afHi, 0.0f, 1.0f, afSlider);
     arNewGeo = min(max(fNewGeo, fMinGeo), fMaxGeo);
     // Shift tex by the clamped geo delta so hitting a geo limit does not keep advancing tex.
-    arNewTex = min(max(afOldTex - (afOldGeo - arNewGeo), fMinTex), fMaxTex);
+    arNewTex = min(max(fBaseTex - (fBaseGeo - arNewGeo), fMinTex), fMaxTex);
 }
 
 // Keep an integer preset age from slipping below floor() due to float noise in a FaceGen basis step.
@@ -563,20 +610,15 @@ inline void RaceSexMenu::ChangeAge()
 #endif
 #ifdef VIBLIVION
     Tile* pAgeTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
-    const float fNewAge = pAgeTile ? pAgeTile->GetFloat(Tile::eUser0) : fAge;
     s_bRaceSexApplyAge = (pAgeTile != 0);
     s_bRaceSexApplyComp = false;
     s_bRaceSexRelative = true;
-    s_fRaceSexAgeStep = pAgeTile ? (fNewAge - fAge) : 0.0f;
-    s_fRaceSexCompStep = 0.0f;
     if (pAgeTile)
-        fAge = fNewAge;
+        fAge = pAgeTile->GetFloat(Tile::eUser0);
     UpdatePlayerHead(false);
     s_bRaceSexApplyAge = true;
     s_bRaceSexApplyComp = true;
     s_bRaceSexRelative = false;
-    s_fRaceSexAgeStep = 0.0f;
-    s_fRaceSexCompStep = 0.0f;
 #else
     UpdatePlayerHead(false);
 #endif
@@ -939,8 +981,8 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
         float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
         float fvalNewGeo;
         float fvalNewTex;
-        RaceSexComputeSliderAttr(fvalOldGeo, fvalOldTex, pme->fAge, s_bRaceSexRelative, s_fRaceSexAgeStep,
-            15.0f, 65.0f, 50.0f, fvalNewGeo, fvalNewTex);
+        RaceSexComputeSliderAttr(pme->fAge, s_bRaceSexRelative, s_kRaceSexAgeAnchor,
+            15.0f, 65.0f, 50.0f, fvalOldGeo, fvalOldTex, fvalNewGeo, fvalNewTex);
         RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_GEO, fvalNewGeo);
         RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_TEX, fvalNewTex);
     }
@@ -950,8 +992,8 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
         float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX) - pnpc->GetSexFaceOffset();
         float fvalNewGeo;
         float fvalNewTex;
-        RaceSexComputeSliderAttr(fvalOldGeo, fvalOldTex, pme->fComp, s_bRaceSexRelative, s_fRaceSexCompStep,
-            -2.0f, 2.0f, 4.0f, fvalNewGeo, fvalNewTex);
+        RaceSexComputeSliderAttr(pme->fComp, s_bRaceSexRelative, s_kRaceSexCompAnchor,
+            -2.0f, 2.0f, 4.0f, fvalOldGeo, fvalOldTex, fvalNewGeo, fvalNewTex);
         fvalNewGeo = pnpc->GetSexFaceOffset() + fvalNewGeo;
         fvalNewTex = pnpc->GetSexFaceOffset() + fvalNewTex;
         RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
@@ -1114,6 +1156,9 @@ void UpdatePlayerFaceAge()
 #ifdef VIBLIVION
     // Compute offset directly from MeanFaceCoord to avoid (target - (mean + offset)) + offset float drift.
     BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->MeanFaceCoord, &kCurrent, (FaceGenData*)pNPC->GetOffsetFaceCoord());
+    // Re-anchor so Tone slider texture edits are not undone on the next Age/Complexion drag.
+    RaceSexMenu* pMenu = (RaceSexMenu*)pMenuTile->GetMenu();
+    RaceSexResetAttrAnchors(pNPC, &kCurrent, pMenu->fAge, pMenu->fComp);
 #else
     BSFaceGenManager::MergeFaceGenCoord(&kTarget, (FaceGenData*)pNPC->GetOffsetFaceCoord(), (FaceGenData*)pNPC->GetOffsetFaceCoord(), 0, 0.0f);
 #endif
@@ -1955,6 +2000,7 @@ void RaceSexMenu::Randomize()
     pComplexion->Set(Tile::eUser3, 0.0f);
 #ifdef VIBLIVION
     pme->fComp = pComplexion->GetFloat(Tile::eUser0);
+    RaceSexResetAttrAnchors(pnpc, &tmpcoord, pme->fAge, pme->fComp);
 #endif
 }
 
@@ -2100,8 +2146,6 @@ void RaceSexMenu::SliderRelease()
         s_bRaceSexApplyAge = (fX != fAge);
         s_bRaceSexApplyComp = (fY != fComp);
         s_bRaceSexRelative = true;
-        s_fRaceSexAgeStep = fX - fAge;
-        s_fRaceSexCompStep = fY - fComp;
 #endif
         this->fAge = fX;
         this->fComp = fY;
@@ -2111,8 +2155,6 @@ void RaceSexMenu::SliderRelease()
         s_bRaceSexApplyAge = true;
         s_bRaceSexApplyComp = true;
         s_bRaceSexRelative = false;
-        s_fRaceSexAgeStep = 0.0f;
-        s_fRaceSexCompStep = 0.0f;
 #endif
         UpdatePlayerBody();
     }
@@ -2535,6 +2577,7 @@ bool RaceSexMenu::UpdateLimits(bool abOnCreate)
     SetSliderValue(pTile, this->fComp);
 #ifdef VIBLIVION
     fComp = pTile->GetFloat(Tile::eUser0);
+    RaceSexResetAttrAnchors(pnpc, &tmpcoord, this->fAge, fComp);
 #endif
     return true;
 }
