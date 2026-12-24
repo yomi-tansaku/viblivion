@@ -1417,6 +1417,10 @@
 				>
 			</File>
 			<File
+				RelativePath="TESShared\Sky\Skybox.cpp"
+				>
+			</File>
+			<File
 				RelativePath="TESShared\Sky\SkyObject.cpp"
 				>
 			</File>
