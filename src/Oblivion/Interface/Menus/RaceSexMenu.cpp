@@ -5,6 +5,10 @@
 #endif
 #include "BSShader/BSShaderManager.h"
 #include "BSShader/BSShaderProperty.h"
+#ifdef VIBLIVION
+#include <math.h>
+#include "RenderThread.h"
+#endif
 #include "BSShader/Lighting30ShaderProperty.h"
 #include "BSShader/ShadowSceneNode.h"
 #include "Gamebryo2.0/CORELIBS/NiMain/NiCamera.h"
@@ -472,6 +476,83 @@ extern SettingT<GameSettingCollection> sNo;
 #define RACESEX_FOCUS_IS(name) (this->pMenu->GetFloat(Tile::eUser0) == GetMenuPane(BSStringT<char>((name).uValue.str))->GetFloat(Tile::eID))
 // Whether a click id is a tile. Inlined.
 #define RACESEX_CLICK_IS(a, b) ((float)aiID == GetMenuPaneItem(BSStringT<char>((a).uValue.str), BSStringT<char>((b).uValue.str))->GetFloat(Tile::eID))
+#ifdef VIBLIVION
+static bool s_bRaceSexApplyAge = true;
+static bool s_bRaceSexApplyComp = true;
+// Slider travel since the last apply; shape sliders drift FANATT_AGE/GENDER, so Age/Complexion move the face by delta.
+static bool s_bRaceSexRelative = false;
+static float s_fRaceSexAgeStep = 0.0f;
+static float s_fRaceSexCompStep = 0.0f;
+
+// Apply one FaceGen attribute while keeping the other strictly untouched, even if either is out of bounds.
+static void RaceSexApplySingleAttr(FaceGenData& arCoord, FanAttribE aeAtt, FanTypeE aeType, float afTarget)
+{
+    const float fCur = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, aeAtt, aeType);
+    const float fDelta = afTarget - fCur;
+    if (fDelta > -1e-6f && fDelta < 1e-6f)
+        return;
+    const float fAttLo = (aeAtt == FANATT_AGE) ? 15.0f : -4.0f;
+    const float fAttHi = (aeAtt == FANATT_AGE) ? 65.0f : 4.0f;
+    const FanAttribE eOther = (aeAtt == FANATT_AGE) ? FANATT_GENDER : FANATT_AGE;
+    const float fOther = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, eOther, aeType);
+    const float fOtherLo = (eOther == FANATT_AGE) ? 15.0f : -4.0f;
+    const float fOtherHi = (eOther == FANATT_AGE) ? 65.0f : 4.0f;
+    if (afTarget >= fAttLo && afTarget <= fAttHi && fOther >= fOtherLo && fOther <= fOtherHi)
+    {
+        BSFaceGenManager::SetFaceCoordAttribute(&arCoord, aeAtt, aeType, afTarget);
+        return;
+    }
+    // Probe a unit step strictly inside [15, 65] x [-4, 4] so setAttributes cannot clamp either attribute.
+    FaceGenData kBase;
+    FaceGenData kAfter;
+    FaceGenData kStep;
+    BSFaceGenManager::CopyFaceGenCoord(&arCoord, &kBase);
+    BSFaceGenManager::SetFaceCoordAttribute(&kBase, FANATT_AGE, aeType, 40.0f);
+    BSFaceGenManager::SetFaceCoordAttribute(&kBase, FANATT_GENDER, aeType, 0.0f);
+    BSFaceGenManager::CopyFaceGenCoord(&kBase, &kAfter);
+    BSFaceGenManager::SetFaceCoordAttribute(&kAfter, aeAtt, aeType, (aeAtt == FANATT_AGE) ? 41.0f : 1.0f);
+    BSFaceGenManager::OffsetFaceGenCoord(&kBase, &kAfter, &kStep);
+    arCoord[aeType][0] += kStep[aeType][0] * fDelta;
+}
+
+// Compute geo/tex targets for Age or Complexion without popping out-of-bounds drift or desyncing tex on clamp.
+static void RaceSexComputeSliderAttr(float afOldGeo, float afOldTex, float afSlider, bool abRelative, float afStep,
+    float afLo, float afHi, float afSpan, float& arNewGeo, float& arNewTex)
+{
+    // Slider ends stay absolute so the extremes remain reachable after coupled drift.
+    const bool bRel = abRelative && afSlider > 0.0f && afSlider < 1.0f;
+    const float fMinGeo = bRel ? min(afLo, afOldGeo) : afLo;
+    const float fMaxGeo = bRel ? max(afHi, afOldGeo) : afHi;
+    const float fMinTex = bRel ? min(afLo, afOldTex) : afLo;
+    const float fMaxTex = bRel ? max(afHi, afOldTex) : afHi;
+    float fNewGeo = bRel ? (afOldGeo + afStep * afSpan) : FLerp(afLo, afHi, 0.0f, 1.0f, afSlider);
+    arNewGeo = min(max(fNewGeo, fMinGeo), fMaxGeo);
+    // Shift tex by the clamped geo delta so hitting a geo limit does not keep advancing tex.
+    arNewTex = min(max(afOldTex - (afOldGeo - arNewGeo), fMinTex), fMaxTex);
+}
+
+// Keep an integer preset age from slipping below floor() due to float noise in a FaceGen basis step.
+static void RaceSexPreserveAgeFloor(FaceGenData& arCoord, float afOrigAgeGeo)
+{
+    if (afOrigAgeGeo < 15.0f || afOrigAgeGeo > 65.0f)
+        return;
+    const float fAfterAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&arCoord, FANATT_AGE, FANTYPE_GEO);
+    const double dFloor = floor((double)afOrigAgeGeo);
+    if (afOrigAgeGeo > fAfterAgeGeo && (afOrigAgeGeo - fAfterAgeGeo) < 1e-3f &&
+        floor((double)fAfterAgeGeo) < dFloor)
+        RaceSexApplySingleAttr(arCoord, FANATT_AGE, FANTYPE_GEO, (float)dFloor + 1e-4f);
+}
+
+// Clamp hair RGB slider floats to [0, 1] and round to nearest byte so out-of-range tiles cannot wrap.
+static UInt32 RaceSexPackHairColor(float afR, float afG, float afB)
+{
+    const UInt32 uiR = (UInt32)(SInt32)(min(max(afR, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const UInt32 uiG = (UInt32)(SInt32)(min(max(afG, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const UInt32 uiB = (UInt32)(SInt32)(min(max(afB, 0.0f), 1.0f) * 255.0f + 0.5f);
+    return (uiB << 16) | (uiG << 8) | uiR;
+}
+#endif
+
 // Name src: OR PDB.
 // FUNCTION PC1.2.1 INLINEE XB1.2.1 0x82349920 PC1.2 INLINEE PC1.1 INLINEE PC1.0 INLINEE XB1.0 ?.
 inline void RaceSexMenu::ChangeAge()
@@ -480,7 +561,25 @@ inline void RaceSexMenu::ChangeAge()
     // the Xbox holds off the file cache while the head is rebuilt
     XFileCachePause kPause;
 #endif
+#ifdef VIBLIVION
+    Tile* pAgeTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
+    const float fNewAge = pAgeTile ? pAgeTile->GetFloat(Tile::eUser0) : fAge;
+    s_bRaceSexApplyAge = (pAgeTile != 0);
+    s_bRaceSexApplyComp = false;
+    s_bRaceSexRelative = true;
+    s_fRaceSexAgeStep = pAgeTile ? (fNewAge - fAge) : 0.0f;
+    s_fRaceSexCompStep = 0.0f;
+    if (pAgeTile)
+        fAge = fNewAge;
     UpdatePlayerHead(false);
+    s_bRaceSexApplyAge = true;
+    s_bRaceSexApplyComp = true;
+    s_bRaceSexRelative = false;
+    s_fRaceSexAgeStep = 0.0f;
+    s_fRaceSexCompStep = 0.0f;
+#else
+    UpdatePlayerHead(false);
+#endif
     UpdatePlayerBody();
 }
 
@@ -593,6 +692,10 @@ void RaceSexMenu::DoClick(SInt32 aiID, Tile* apTarget)
             TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
             pnpc->RecallUndo();
             ReCreatePlayerHead();
+#ifdef VIBLIVION
+            // Refresh cached fAge/fComp and UI controls to match the restored face coordinates.
+            UpdateLimits(0);
+#endif
         }
         else
         {
@@ -826,6 +929,37 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
     FaceGenData tempcoord;
     FaceGenData destcoord;
     BSFaceGenManager::MergeFaceGenCoord((FaceGenData*)pnpc->GetFormRace()->MeanFaceCoord, (FaceGenData*)pnpc->GetOffsetFaceCoord(), &tempcoord, 0, 0.0f);
+#ifdef VIBLIVION
+    const bool bApplyAge = s_bRaceSexApplyAge;
+    const bool bApplyComp = s_bRaceSexApplyComp;
+    const float fOrigAgeGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
+    if (bApplyAge)
+    {
+        float fvalOldGeo = fOrigAgeGeo;
+        float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
+        float fvalNewGeo;
+        float fvalNewTex;
+        RaceSexComputeSliderAttr(fvalOldGeo, fvalOldTex, pme->fAge, s_bRaceSexRelative, s_fRaceSexAgeStep,
+            15.0f, 65.0f, 50.0f, fvalNewGeo, fvalNewTex);
+        RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_GEO, fvalNewGeo);
+        RaceSexApplySingleAttr(tempcoord, FANATT_AGE, FANTYPE_TEX, fvalNewTex);
+    }
+    if (bApplyComp)
+    {
+        float fvalOldGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_GEO) - pnpc->GetSexFaceOffset();
+        float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX) - pnpc->GetSexFaceOffset();
+        float fvalNewGeo;
+        float fvalNewTex;
+        RaceSexComputeSliderAttr(fvalOldGeo, fvalOldTex, pme->fComp, s_bRaceSexRelative, s_fRaceSexCompStep,
+            -2.0f, 2.0f, 4.0f, fvalNewGeo, fvalNewTex);
+        fvalNewGeo = pnpc->GetSexFaceOffset() + fvalNewGeo;
+        fvalNewTex = pnpc->GetSexFaceOffset() + fvalNewTex;
+        RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
+        RaceSexApplySingleAttr(tempcoord, FANATT_GENDER, FANTYPE_TEX, fvalNewTex);
+    }
+    if (!bApplyAge && bApplyComp)
+        RaceSexPreserveAgeFloor(tempcoord, fOrigAgeGeo);
+#else
     float fvalOldGeo = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_GEO);
     float fvalOldTex = BSFaceGenManager::GetFaceCoordAttribute(&tempcoord, FANATT_AGE, FANTYPE_TEX);
     float fAge = pme->fAge;
@@ -846,11 +980,17 @@ void RaceSexMenu::UpdatePlayerHead(bool abChangeRace)
     fvalNewTex = pnpc->GetSexFaceOffset() + fvalNewTex;
     BSFaceGenManager::SetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_GEO, fvalNewGeo);
     BSFaceGenManager::SetFaceCoordAttribute(&tempcoord, FANATT_GENDER, FANTYPE_TEX, fvalNewTex);
+#endif
     BSFaceGenManager::InitFaceGenCoord(&destcoord);
     FaceGenData maincoord;
     pnpc->GetFaceCoord(maincoord);
     BSFaceGenManager::OffsetFaceGenCoord(&maincoord, &tempcoord, &destcoord);
+#ifdef VIBLIVION
+    // Compute offset directly from MeanFaceCoord to avoid (temp - (mean + offset)) + offset float drift.
+    BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pnpc->GetFormRace()->MeanFaceCoord, &tempcoord, (FaceGenData*)pnpc->GetOffsetFaceCoord());
+#else
     BSFaceGenManager::MergeFaceGenCoord(&destcoord, (FaceGenData*)pnpc->GetOffsetFaceCoord(), (FaceGenData*)pnpc->GetOffsetFaceCoord(), 0, 0.0f);
+#endif
     NiNode* pFace = (NiNode*)pPlayer->GetFaceNodeBiped(0);
     for (SInt32 iPass = 2; iPass; --iPass)
     {
@@ -971,7 +1111,12 @@ void UpdatePlayerFaceAge()
     FaceGenData kParams;
     pNPC->GetFaceCoord(kParams);
     BSFaceGenManager::OffsetFaceGenCoord(&kParams, &kCurrent, &kTarget);
+#ifdef VIBLIVION
+    // Compute offset directly from MeanFaceCoord to avoid (target - (mean + offset)) + offset float drift.
+    BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->MeanFaceCoord, &kCurrent, (FaceGenData*)pNPC->GetOffsetFaceCoord());
+#else
     BSFaceGenManager::MergeFaceGenCoord(&kTarget, (FaceGenData*)pNPC->GetOffsetFaceCoord(), (FaceGenData*)pNPC->GetOffsetFaceCoord(), 0, 0.0f);
+#endif
     FaceGenNpcData kData;
     pNPC->GetFormRace()->GetFaceGenData(pNPC, kData);
     BSFaceGenManager::PrepareHeadForShaders((BSFaceGenNiNode*)pPlayer->GetFaceNodeBiped(0), kData);
@@ -1166,7 +1311,11 @@ void RaceSexMenu::CheckHairColorChange()
         float fcolorR = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
         float fcolorG = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
         float fcolorB = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+        UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
+#else
         UInt32 icolor = ((UInt8)(fcolorB * 255.0f) << 16) | ((UInt8)(fcolorG * 255.0f) << 8) | (UInt8)(fcolorR * 255.0f);
+#endif
         pTile = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sColor.uValue.str));
         pTile->Set(Tile::eUser13, 2.0f);
         if (icolor == uiHairColor[(SInt32)GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sColor.uValue.str))->GetFloat(Tile::eUser0)])
@@ -1332,8 +1481,16 @@ void RaceSexMenu::ChangeEyes(bool abRecreateHead)
     {
         if ((SInt32)iEyes != GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sEyes.uValue.str))->GetFloat(Tile::eUser0))
             SetToggleValue(GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sEyes.uValue.str)), (float)(SInt32)this->iEyes);
+#ifdef VIBLIVION
+        // UpdatePlayerEyes swaps both face nodes in place via TESNPC::SwapEyes; only rebuild if nodes were cloned.
+        TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
+        if (abRecreateHead && (!pnpc || pPlayer->GetFaceNodeBiped(0) != (BSFaceGenNiNode*)pnpc->spHeadBiped ||
+            pPlayer->GetFaceNodeSkinned(0) != (BSFaceGenNiNode*)pnpc->spHeadSkinned))
+            ReCreatePlayerHead();
+#else
         if (abRecreateHead)
             ReCreatePlayerHead();
+#endif
     }
 }
 
@@ -1701,7 +1858,11 @@ void RaceSexMenu::ChangeHairColor(bool abChangeName)
     float fcolorR = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
     float fcolorG = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
     float fcolorB = GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+    UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
+#else
     UInt32 icolor = ((UInt8)(fcolorB * 255.0f) << 16) | ((UInt8)(fcolorG * 255.0f) << 8) | (UInt8)(fcolorR * 255.0f);
+#endif
     TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
     if (abChangeName)
     {
@@ -1781,6 +1942,10 @@ void RaceSexMenu::Randomize()
     pAge->Set(Tile::eUser3, -2147483648.0f);
     pAge->Set(Tile::eUser3, fValue);
     pAge->Set(Tile::eUser3, 0.0f);
+#ifdef VIBLIVION
+    // Read back the tile value so XML clamping cannot make SliderRelease trigger a spurious head rebuild or skewed step.
+    pme->fAge = pAge->GetFloat(Tile::eUser0);
+#endif
     float fOldComp = BSFaceGenManager::GetFaceCoordAttribute(&tmpcoord, FANATT_GENDER, FANTYPE_GEO) - pnpc->GetSexFaceOffset();
     pme->fComp = (fOldComp - -2.0f) * 0.25f * fScale + 0.0f;
     Tile* pComplexion = pme->GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sComplexion.uValue.str));
@@ -1788,6 +1953,9 @@ void RaceSexMenu::Randomize()
     pComplexion->Set(Tile::eUser3, -2147483648.0f);
     pComplexion->Set(Tile::eUser3, fCompValue);
     pComplexion->Set(Tile::eUser3, 0.0f);
+#ifdef VIBLIVION
+    pme->fComp = pComplexion->GetFloat(Tile::eUser0);
+#endif
 }
 
 // GLOBAL PC1.2.1 0x00B38B78 XB1.2.1 ? PC1.2 0x00B38B78 PC1.1 0x00AF7B24 PC1.0 0x00ADECD8 XB1.0 ?. Name src: OR PDB
@@ -1896,8 +2064,13 @@ void RaceSexMenu::SliderRelease()
     float fRed = RACESEX_ITEM(sHair, sRed)->GetFloat(Tile::eUser0);
     float fGreen = RACESEX_ITEM(sHair, sGreen)->GetFloat(Tile::eUser0);
     float fBlue = RACESEX_ITEM(sHair, sBlue)->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+    // Round and clamp slider floats so float error or out-of-range tiles do not falsely trigger ChangeHairColor.
+    UInt32 uiColor = RaceSexPackHairColor(fRed, fGreen, fBlue);
+#else
     UInt32 uiColor = ((((UInt8)(SInt32)(fBlue * 255.0f) << 8) | (UInt8)(SInt32)(fGreen * 255.0f)) << 8)
         | (UInt8)(SInt32)(fRed * 255.0f);
+#endif
     if (uiColor != pNPC->GetHairColor())
         ChangeHairColor(true);
     if (RACESEX_ITEM(sHair, sLength)->GetFloat(Tile::eUser0) != pNPC->GetHairLength())
@@ -1923,10 +2096,24 @@ void RaceSexMenu::SliderRelease()
     float fY = RACESEX_ITEM(sMain, sComplexion)->GetFloat(Tile::eUser0);
     if (fX != fAge || fY != fComp)
     {
+#ifdef VIBLIVION
+        s_bRaceSexApplyAge = (fX != fAge);
+        s_bRaceSexApplyComp = (fY != fComp);
+        s_bRaceSexRelative = true;
+        s_fRaceSexAgeStep = fX - fAge;
+        s_fRaceSexCompStep = fY - fComp;
+#endif
         this->fAge = fX;
         this->fComp = fY;
         UpdatePlayerHair(false);
         UpdatePlayerHead(true);
+#ifdef VIBLIVION
+        s_bRaceSexApplyAge = true;
+        s_bRaceSexApplyComp = true;
+        s_bRaceSexRelative = false;
+        s_fRaceSexAgeStep = 0.0f;
+        s_fRaceSexCompStep = 0.0f;
+#endif
         UpdatePlayerBody();
     }
     SInt32 iValue = (SInt32)RACESEX_ITEM(sMain, sEyes)->GetFloat(Tile::eUser0);
@@ -1979,11 +2166,34 @@ void RaceSexMenu::OnFaceSliderChange(SInt32 apChangedSlider)
         fValue = MapRange(fRaw, 0.0f, 1.0f, -10.0f, 10.0f);
     }
     Tile* pTile = pMenuItems[apChangedSlider];
+#ifdef VIBLIVION
+    const FanTypeE eType = (FanTypeE)((SInt32)pTile->GetFloat(Tile::eUser8));
+    const float fOrigAgeGeo = (eType == FANTYPE_GEO)
+        ? BSFaceGenManager::GetFaceCoordAttribute(&kData, FANATT_AGE, FANTYPE_GEO)
+        : 0.0f;
+    const float fOrigGenderGeo = (eType == FANTYPE_GEO)
+        ? BSFaceGenManager::GetFaceCoordAttribute(&kData, FANATT_GENDER, FANTYPE_GEO)
+        : 0.0f;
+    BSFaceGenManager::SetFaceCoordValue(&kData, eType, FANSYMM_SYMM, (UInt32)(pTile->GetFloat(Tile::eUser7) - 1.0f), fValue);
+    if (eType == FANTYPE_GEO)
+    {
+        // Keep shape sliders from drifting FANATT_AGE (10-year detail DDS buckets) or FANATT_GENDER (Complexion).
+        RaceSexApplySingleAttr(kData, FANATT_AGE, FANTYPE_GEO, fOrigAgeGeo);
+        RaceSexApplySingleAttr(kData, FANATT_GENDER, FANTYPE_GEO, fOrigGenderGeo);
+        RaceSexPreserveAgeFloor(kData, fOrigAgeGeo);
+    }
+#else
     BSFaceGenManager::SetFaceCoordValue(&kData, (FanTypeE)((SInt32)pTile->GetFloat(Tile::eUser8)), FANSYMM_SYMM, (UInt32)(pTile->GetFloat(Tile::eUser7) - 1.0f), fValue);
+#endif
     FaceGenData kParams;
     pNPC->GetFaceCoord(kParams);
     BSFaceGenManager::OffsetFaceGenCoord(&kParams, &kData, &kResult);
+#ifdef VIBLIVION
+    // Compute offset directly from MeanFaceCoord to avoid (target - (mean + offset)) + offset float drift.
+    BSFaceGenManager::OffsetFaceGenCoord((FaceGenData*)pNPC->GetFormRace()->MeanFaceCoord, &kData, (FaceGenData*)pNPC->GetOffsetFaceCoord());
+#else
     BSFaceGenManager::MergeFaceGenCoord(&kResult, (FaceGenData*)pNPC->GetOffsetFaceCoord(), (FaceGenData*)pNPC->GetOffsetFaceCoord(), 0, 0.0f);
+#endif
     if (pMenuItems[apChangedSlider]->GetFloat(Tile::eUser8) == 0.0f)
     {
         NiNode* pFace = (NiNode*)pPlayer->GetFaceNodeBiped(0);
@@ -2026,7 +2236,11 @@ bool RaceSexMenu::UpdatePlayerEyes()
     TESNPC* pnpc = (TESNPC*)pPlayer->GetObjectReference();
     NiPointer<NiTriBasedGeom> spLeftEye;
     NiPointer<NiTriBasedGeom> spRightEye;
+#ifdef VIBLIVION
+    if (pPlayer->GetFaceNodeBiped(0) || pPlayer->GetFaceNodeSkinned(0))
+#else
     if (pPlayer->GetFaceNodeBiped(0))
+#endif
     {
         BSSimpleList<TESEyes*>* peyes_list = &pnpc->GetFormRace()->EyeList;
         SInt32 a = -1;
@@ -2058,6 +2272,11 @@ bool RaceSexMenu::UpdatePlayerEyes()
                 ->Set(Tile::eUser6, peye_item->GetFullName());
             pnpc->SetEyeColor(peye_item);
         }
+#ifdef VIBLIVION
+        RenderThreadTouch(RT_TOUCH_GENERAL);
+        pnpc->SwapEyes(peye_item);
+        return true;
+#else
         UInt32 isizeArray = ((NiNode*)pPlayer->GetFaceNodeBiped(0))->GetArrayCount();
         for (UInt32 ichild = 0; ichild < isizeArray; ichild++)
         {
@@ -2096,6 +2315,7 @@ bool RaceSexMenu::UpdatePlayerEyes()
         if (pobj)
             BSShaderManager::PrepareObject(pobj, 1, 1, 1);
         return true;
+#endif
     }
     return false;
 }
@@ -2304,11 +2524,18 @@ bool RaceSexMenu::UpdateLimits(bool abOnCreate)
     this->fAge = FLerp(0.0f, 1.0f, 15.0f, 65.0f, fOldAge);
     pTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sAge.uValue.str));
     SetSliderValue(pTile, this->fAge);
+#ifdef VIBLIVION
+    // Read back the tile value so XML clamping cannot make SliderRelease trigger a spurious head rebuild.
+    this->fAge = pTile->GetFloat(Tile::eUser0);
+#endif
     float fSexFaceOffset = pnpc->GetSex() == SEX_MALE ? -2.0f : 2.0f;
     float dOldComp = BSFaceGenManager::GetFaceCoordAttribute(&tmpcoord, FANATT_GENDER, FANTYPE_GEO) - fSexFaceOffset;
     fComp = FLerp(0.0f, 1.0f, -2.0f, 2.0f, dOldComp);
     pTile = GetMenuPaneItem(BSStringT<char>(sMain.uValue.str), BSStringT<char>(sComplexion.uValue.str));
     SetSliderValue(pTile, this->fComp);
+#ifdef VIBLIVION
+    fComp = pTile->GetFloat(Tile::eUser0);
+#endif
     return true;
 }
 
@@ -2719,7 +2946,11 @@ Tile* RaceSexMenu::Create(bool abFirstTime)
             float fcolorR = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sRed.uValue.str))->GetFloat(Tile::eUser0);
             float fcolorG = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sGreen.uValue.str))->GetFloat(Tile::eUser0);
             float fcolorB = pme->GetMenuPaneItem(BSStringT<char>(sHair.uValue.str), BSStringT<char>(sBlue.uValue.str))->GetFloat(Tile::eUser0);
+#ifdef VIBLIVION
+            UInt32 icolor = RaceSexPackHairColor(fcolorR, fcolorG, fcolorB);
+#else
             UInt32 icolor = ((((UInt8)(SInt32)(fcolorB * 255.0f) << 8) | (UInt8)(SInt32)(fcolorG * 255.0f)) << 8) | (UInt8)(SInt32)(fcolorR * 255.0f);
+#endif
             for (SInt32 ii = 0; ii < 0x10; ii++)
             {
                 if (icolor == pme->uiHairColor[ii])
@@ -2727,7 +2958,13 @@ Tile* RaceSexMenu::Create(bool abFirstTime)
                         BSStringT<char>(sColor.uValue.str)), (float)ii);
             }
         }
+#ifdef VIBLIVION
+        // Skip UpdatePlayerHead(false) on open so reopening chargen does not clamp or re-project untouched faces.
+        if (pPlayer->GetFaceNodeBiped(0) && pPlayer->GetFaceNodeSkinned(0) && pPlayer->GetCurrentAIProcess())
+            pPlayer->GetCurrentAIProcess()->ClearFaceAnimationData();
+#else
         RaceSexMenu::UpdatePlayerHead(false);
+#endif
         if (Interface::IsMenuIDVisible(Interface::eMessageMenu, 0))
             ptile->Set(Tile::eVisible, 1.0f);
         else
